@@ -4,7 +4,8 @@
 // a frame. In the frame a dark field has an opaque `::selection` background, as the Claude Code chat input has
 // (`color-mix(in srgb, var(--app-theme-accent) 38%, var(--app-raised))`). The check selects the field's text and reads
 // the selection's color from a snapshot: WebKit's dark appearance keeps it at 80% alpha, where `blendWithWhite` would
-// draw a dark navy. It also checks that a light theme and the extension's own `color-scheme` keep theirs.
+// draw a dark navy. It also checks that a light theme, the extension's own `color-scheme` on a field and the inputs
+// that are not text fields (a checkbox, a date picker) keep theirs.
 // Prints one JSON line per step; exits 1 when a step fails. `--without` leaves the script out, to see the failure.
 // Usage: swift port/tools/extensions/selection-color-check.swift <input_color_scheme.js> [--without]
 import AppKit
@@ -26,7 +27,7 @@ textarea { position: fixed; left: 0; top: 0; width: 600px; height: 120px; paddin
   font: 64px/80px -apple-system, sans-serif; color: #e9e9e9; background: #252626; caret-color: transparent; }
 textarea::selection { background: #5f7aa0; color: #e9e9e9; }
 #own { color-scheme: light; top: 200px; }
-</style></head><body><textarea id="field">mmmmmm</textarea><textarea id="own"></textarea><div contenteditable id="editable">x</div></body></html>
+</style></head><body><textarea id="field">mmmmmm</textarea><textarea id="own"></textarea><div contenteditable id="editable">x</div><input id="text"><input type="search"><input type="checkbox"><input type="DATE"></body></html>
 """
 
 let page = """
@@ -66,8 +67,9 @@ webView.loadHTMLString(page, baseURL: URL(string: "https://selection-color-check
     try? await Task.sleep(nanoseconds: milliseconds * 1_000_000)
 }
 
-@MainActor func waitForFrame() async {
-    for _ in 0..<100 where await evaluate("String(!!frames[0]?.document.getElementById('field'))") != "true" {
+/// Waits for the frame of `theme`: after `show`, the old frame still has the field until the new `srcdoc` loads.
+@MainActor func waitForFrame(_ theme: String) async {
+    for _ in 0..<100 where await evaluate("String(frames[0]?.document.body?.className === '\(theme)' && !!frames[0].document.getElementById('field'))") != "true" {
         await pause(100)
     }
 }
@@ -103,9 +105,10 @@ var failed = false
 func hex(_ color: (r: Int, g: Int, b: Int)) -> String { String(format: "#%02x%02x%02x", color.r, color.g, color.b) }
 
 Task { @MainActor in
-    await waitForFrame()
-    let schemes = await evaluate("[...frames[0].document.querySelectorAll('textarea, [contenteditable]')].map(e => getComputedStyle(e).colorScheme).join(',')")
-    report("dark theme: the field and the contenteditable take dark, the extension's own scheme stays", schemes == "dark,light,dark", schemes, "dark,light,dark")
+    await waitForFrame("vscode-dark")
+    let schemes = await evaluate("[...frames[0].document.querySelectorAll('textarea, [contenteditable], input')].map(e => getComputedStyle(e).colorScheme).join(',')")
+    let dark = "dark,light,dark,dark,dark,normal,normal"
+    report("dark theme: the text fields take dark, the extension's own scheme and the other controls stay", schemes == dark, schemes, dark)
 
     window.makeFirstResponder(webView)
     _ = await evaluate("(() => { const field = frames[0].document.getElementById('field'); frames[0].focus(); field.focus(); field.setSelectionRange(0, field.value.length); })()")
@@ -118,10 +121,10 @@ Task { @MainActor in
     }
 
     _ = await evaluate("show('vscode-light')")
-    await pause(300)
-    await waitForFrame()
-    let light = await evaluate("[...frames[0].document.querySelectorAll('textarea, [contenteditable]')].map(e => getComputedStyle(e).colorScheme).join(',')")
-    report("light theme: the fields keep the normal scheme", light == "normal,light,normal", light, "normal,light,normal")
+    await waitForFrame("vscode-light")
+    let light = await evaluate("[...frames[0].document.querySelectorAll('textarea, [contenteditable], input')].map(e => getComputedStyle(e).colorScheme).join(',')")
+    let normal = "normal,light,normal,normal,normal,normal,normal"
+    report("light theme: the fields keep the normal scheme", light == normal, light, normal)
     exit(failed ? 1 : 0)
 }
 app.run()
