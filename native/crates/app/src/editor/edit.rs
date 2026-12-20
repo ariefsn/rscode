@@ -274,24 +274,54 @@ impl OpenEditor {
         self.set_heads_past_injections(heads);
     }
 
-    /// `cursorUp`/`cursorDown`: from a selection's start or end, keeping the visible column through short lines.
-    pub fn move_vertically(&mut self, down: bool, select: bool) {
+    /// `cursorUp`/`cursorDown` and `cursorPageUp`/`cursorPageDown`: `count` lines from a selection's start or end,
+    /// keeping the visible column through short lines.
+    pub fn move_vertically(&mut self, down: bool, select: bool, count: usize) {
         if self.wraps() {
-            return self.move_vertically_in_view(down, select);
+            return self.move_vertically_in_view(down, select, count);
         }
         let tab_size = self.document().indentation.tab_size;
         let hidden = self.folding.hidden().to_vec();
         let injected = self.injected_text.clone();
         let mut heads_past = (0..self.selections.len()).map(|index| self.head_past_injections(index)).collect::<Vec<_>>().into_iter();
-        self.move_cursors(select, |lines, selection, leftover| {
+        let line_count = self.document().lines.len();
+        let mut results = Vec::with_capacity(self.selections.len());
+        for (index, &selection) in self.selections.iter().enumerate() {
             let head_past = heads_past.next().expect("one past count per cursor");
+            let (_, head_leftover) = self.leftover(index);
             let (from, past) = match (select || selection.is_empty(), down) {
                 (true, _) => (selection.head, head_past),
                 (false, false) => (selection.start(), if selection.start() == selection.head { head_past } else { 0 }),
                 (false, true) => (selection.end(), if selection.end() == selection.head { head_past } else { 0 }),
             };
-            cursor::vertical_over_injections(lines, &injected, &hidden, from, past, leftover, down, tab_size)
-        });
+            let target = (0..count).try_fold(from.line, |line, _| folding::shown_neighbour(line_count, &hidden, line, down));
+            let use_shaped = self.cached_text_x(from.line).is_some() || target.is_some_and(|line| self.cached_text_x(line).is_some());
+            let step = if use_shaped {
+                let from_layout = self.line_layout(from.line);
+                let target_x = from_layout.cursor_x(from.column, past) + head_leftover as f32;
+                let visible = target_x.round() as isize;
+                let (moved, moved_visible) = match target {
+                    None if down => {
+                        let last_line = folding::last_shown_line(line_count, &hidden);
+                        let last = Position::new(last_line, cursor::line_len(&self.document().lines, last_line));
+                        (last, self.line_layout(last_line).width().round() as isize)
+                    }
+                    None => (Position::default(), 0),
+                    Some(line) => {
+                        let to_layout = self.line_layout(line);
+                        let column = to_layout.column_at(target_x.max(0.));
+                        let end_x = to_layout.cursor_x(column, if down { usize::MAX } else { 0 }).round() as isize;
+                        (Position::new(line, column), end_x)
+                    }
+                };
+                (moved, if moved == from { 0 } else { visible - moved_visible })
+            } else {
+                cursor::vertical_over_injections(&self.document().lines, &injected, &hidden, from, past, head_leftover, down, target, tab_size)
+            };
+            results.push(step);
+        }
+        let mut results = results.into_iter();
+        self.move_cursors(select, |_, _, _| results.next().expect("one result per cursor"));
         self.set_heads_past_all_injections(down);
     }
 
@@ -326,6 +356,13 @@ impl OpenEditor {
             return self.move_to_line_edge_in_view(end, select);
         }
         self.move_cursors(select, |lines, selection, _| (if end { cursor::line_end(lines, selection.head) } else { cursor::line_start(lines, selection.head) }, 0));
+        self.set_heads_past_all_injections(end);
+    }
+
+    /// coreCommands.ts `LineStartCommand`/`LineEndCommand` (`cursorLineStart`/`cursorLineEnd`, macOS Ctrl+A/Ctrl+E):
+    /// each cursor to its model line's first or last column, without Home's toggle and whatever the wrapping.
+    pub fn move_to_model_line_edge(&mut self, end: bool, select: bool) {
+        self.move_cursors(select, |lines, selection, _| (if end { cursor::line_end(lines, selection.head) } else { Position::new(selection.head.line, 0) }, 0));
         self.set_heads_past_all_injections(end);
     }
 
@@ -1197,6 +1234,7 @@ impl OpenEditor {
         self.injected_text.sort_by_key(|injection| injection.position);
         super::decoration_types::place_decoration_content(&self.text_decorations, lines, &mut self.injected_text);
         self.word_wrap.lines_changed_elsewhere(lines, &self.injected_text);
+        self.shaped_lines.borrow_mut().clear();
         drop(model);
         self.seen_version = version;
         self.selections = selections;
@@ -1280,7 +1318,9 @@ impl OpenEditor {
         drop(model_guard);
         self.track_text_decorations(start, end, end_of(start, text));
         let mut model = self.model.borrow_mut();
-        self.word_wrap.lines_replaced(&model.document.lines, start.line, end.line, text.split('\n').count(), &self.injected_text);
+        let inserted = text.split('\n').count();
+        self.shaped_lines.borrow_mut().lines_replaced(start.line, end.line, inserted);
+        self.word_wrap.lines_replaced(&model.document.lines, start.line, end.line, inserted, &self.injected_text);
         let document = &mut model.document;
         document.tokens.accept_edit(&document.lines, start.line, start_byte, &removed, text);
         model.semantic_tokens.accept_edit(&change);
@@ -1743,11 +1783,30 @@ pub(super) mod tests {
         editor.move_horizontally(false, false);
         assert_eq!(editor.selection(), Selection::caret(at(0, 1)));
         editor.move_to(at(0, 4), false);
-        editor.move_vertically(true, false);
-        editor.move_vertically(true, true);
+        editor.move_vertically(true, false, 1);
+        editor.move_vertically(true, true, 1);
         assert_eq!(editor.selection(), Selection { anchor: at(1, 1), head: at(2, 4) });
         editor.select_all();
         assert_eq!(editor.selection().head, at(2, 4));
+    }
+
+    /// cursorMoveCommand.test.ts "move up by cursor move command" and "move up and down with tabs by cursor move
+    /// command" (columns 0-based here).
+    #[test]
+    fn vertical_moves_go_count_lines_and_keep_the_visible_column() {
+        let mut editor = editor("    \tMy First Line\t \n\tMy Second Line\n    Third Line🐶\n\n1", "\n");
+        editor.move_to(at(2, 4), false);
+        editor.move_vertically(false, false, 2);
+        assert_eq!(editor.selection(), Selection::caret(at(0, 4)));
+        editor.move_vertically(false, false, 1);
+        assert_eq!(editor.selection(), Selection::caret(at(0, 0)));
+        editor.move_to(at(0, 4), false);
+        editor.move_vertically(true, false, 4);
+        assert_eq!(editor.selection(), Selection::caret(at(4, 1)));
+        for expected in [at(3, 0), at(2, 4), at(1, 1), at(0, 4)] {
+            editor.move_vertically(false, false, 1);
+            assert_eq!(editor.selection(), Selection::caret(expected));
+        }
     }
 
     /// A paste without clipboard metadata.
