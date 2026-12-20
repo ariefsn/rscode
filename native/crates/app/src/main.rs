@@ -92,6 +92,7 @@ mod power;
 // The process explorer (milestone 19 handoff) is its first caller; until then only its tests build it.
 mod ps;
 mod product;
+mod portable;
 mod update;
 mod profile_template;
 mod timer;
@@ -204,12 +205,6 @@ fn main() -> anyhow::Result<()> {
     let runtime = if args.iter().any(|arg| arg == "--node") { Runtime::Node } else { Runtime::Bun };
     let flag_value = |flag: &str| args.iter().position(|arg| arg == flag).and_then(|i| args.get(i + 1)).cloned();
     let startup_args = &args[if cli_start { 2 } else { 1 }..];
-    let user_data = match argv::user_data_dir(startup_args) {
-        Some(dir) => PathBuf::from(dir),
-        None => default_user_data()?,
-    };
-    std::fs::create_dir_all(&user_data).with_context(|| format!("creating {}", user_data.display()))?;
-    workbench::command_line::USER_DATA.set(user_data.clone()).expect("set once");
     // Packaged (product::BUNDLED_APP) the app files sit beside the binary's folder; run from the
     // checkout they are the VS Code tree (VSCODE_SRC, native/vscode_src.rs).
     #[cfg(target_os = "macos")]
@@ -217,13 +212,24 @@ fn main() -> anyhow::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let bundled = std::env::current_exe()?.parent().map(|root| root.join("resources/app"));
     let bundled = bundled.filter(|app| app.join("product.json").is_file());
+    let packaged = bundled.is_some();
+    let app_root = bundled.unwrap_or_else(|| std::env::var_os("VSCODE_SRC").map_or_else(|| PathBuf::from(env!("VSCODE_SRC")), PathBuf::from));
+    product::load(&app_root, product::is_bundled(&app_root));
+    // bootstrap-node.ts `configurePortable`, before main.ts reads the user data path.
+    // SAFETY: startup is still single-threaded, before launch::listen or the CLI starts any threads.
+    let portable = unsafe { portable::configure(packaged) };
+    let user_data = match (argv::user_data_dir(startup_args), portable) {
+        (Some(dir), _) => PathBuf::from(dir),
+        (None, Some(portable)) => portable.join("user-data"),
+        (None, None) => default_user_data()?,
+    };
+    std::fs::create_dir_all(&user_data).with_context(|| format!("creating {}", user_data.display()))?;
+    workbench::command_line::USER_DATA.set(user_data.clone()).expect("set once");
     // process.ts `cwd()`: cli.rs passes its folder in `VSCODE_CWD`, `open` starts the app in `/`.
     let working_dir = match std::env::var_os("VSCODE_CWD") {
         Some(cwd) => PathBuf::from(cwd),
         None => std::env::current_dir()?,
     };
-    let app_root = bundled.unwrap_or_else(|| std::env::var_os("VSCODE_SRC").map_or_else(|| PathBuf::from(env!("VSCODE_SRC")), PathBuf::from));
-    product::load(&app_root, product::is_bundled(&app_root));
     if product::is_stable() {
         config::registry::use_stable_quality();
     }
@@ -294,8 +300,7 @@ fn main() -> anyhow::Result<()> {
     perf::mark("code/willLoadExtensions");
     let builtins = scan_system_extensions(&app_root)?;
     perf::mark("code/didScanExtensions");
-    // Artur: user extensions live in ~/.rscode/extensions, the default user data dir's extensions folder.
-    let extensions_folder = flag_value("--extensions-dir").map_or_else(|| user_data.join("extensions"), PathBuf::from);
+    let extensions_folder = parsed.string("extensions-dir").map_or_else(|| portable::extensions_folder(&user_data), PathBuf::from);
     #[cfg(windows)]
     configure_unc_access(&user_data, &extensions_folder);
     // code/electron-main/main.ts `initServices` makes the extensions folder; the extensions watcher watches it.
@@ -305,7 +310,8 @@ fn main() -> anyhow::Result<()> {
     let extension_tests = development.as_ref().is_some_and(|development| development.tests_path.is_some());
     let shared_storage = match extension_tests {
         true => Arc::new(Mutex::new(storage::Storage::in_memory())),
-        false => Arc::new(Mutex::new(open_shared_storage(flag_value("--shared-data-dir").map(PathBuf::from))?)),
+        // Port decision: in portable mode the shared data stays in `<portable>/shared-data` too.
+        false => Arc::new(Mutex::new(open_shared_storage(flag_value("--shared-data-dir").map(PathBuf::from).or_else(|| portable.map(|portable| portable.join("shared-data"))))?)),
     };
     let cli_profile = CliProfile::from_args(&args, std::env::var("VSCODE_CLI").is_ok_and(|cli| cli == "1"));
     // app.ts: a start with a forced profile opens only its new empty window.
@@ -447,6 +453,8 @@ pub(crate) struct CliProfile {
     pub disable_extensions: bool,
     /// Each `--disable-extension <id>` of that command line.
     pub disabled_extensions: Vec<String>,
+    /// `--disable-workspace-trust` of the command line that opens the window.
+    pub disable_workspace_trust: bool,
 }
 
 impl CliProfile {
@@ -457,7 +465,8 @@ impl CliProfile {
         let session_arguments = workbench::unattended_restart::SESSION_ARGUMENTS.iter().any(|id| parsed.flag(id));
         let disable_extensions = parsed.flag("disable-extensions");
         let disabled_extensions = parsed.strings("disable-extension").into_iter().map(str::to_owned).collect();
-        CliProfile { name, temp: args.iter().any(|arg| arg == "--profile-temp"), session_arguments, launched_from_cli, disable_extensions, disabled_extensions }
+        let disable_workspace_trust = parsed.flag("disable-workspace-trust");
+        CliProfile { name, temp: args.iter().any(|arg| arg == "--profile-temp"), session_arguments, launched_from_cli, disable_extensions, disabled_extensions, disable_workspace_trust }
     }
 
     pub fn is_forced(&self) -> bool {
@@ -473,18 +482,19 @@ fn the_disable_flags_come_from_the_window_s_own_command_line() {
     let of = |args: &[&str]| {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         let profile = CliProfile::from_args(&args, false);
-        (profile.disable_extensions, profile.disabled_extensions)
+        (profile.disable_extensions, profile.disabled_extensions, profile.disable_workspace_trust)
     };
-    assert_eq!(of(&["code", "/work"]), (false, Vec::new()), "a window opened with no flag leaves every extension enabled");
-    assert_eq!(of(&["code", "--disable-extensions", "/work"]), (true, Vec::new()));
-    assert_eq!(of(&["code", "--disable-extension", "ms-python.python", "/work"]), (false, vec!["ms-python.python".to_owned()]));
+    assert_eq!(of(&["code", "/work"]), (false, Vec::new(), false), "a window opened with no flag leaves every extension enabled");
+    assert_eq!(of(&["code", "--disable-extensions", "/work"]), (true, Vec::new(), false));
+    assert_eq!(of(&["code", "--disable-workspace-trust", "/work"]), (false, Vec::new(), true));
+    assert_eq!(of(&["code", "--disable-extension", "ms-python.python", "/work"]), (false, vec!["ms-python.python".to_owned()], false));
     assert_eq!(
         of(&["code", "--disable-extension", "ms-python.python", "--disable-extension", "vscode.git", "/work"]),
-        (false, vec!["ms-python.python".to_owned(), "vscode.git".to_owned()]),
+        (false, vec!["ms-python.python".to_owned(), "vscode.git".to_owned()], false),
         "every `--disable-extension` of the command line is kept"
     );
     // A later flag-less window does not inherit the first launch's flags: its own command line is what it reads.
-    assert_eq!(of(&["code"]), (false, Vec::new()));
+    assert_eq!(of(&["code"]), (false, Vec::new(), false));
 }
 
 /// `open_window` from a window's command: a failure is logged, the other windows stay.
@@ -574,7 +584,7 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
     }
     let workspace_trust = workspace_trust::WorkspaceTrust::new(shared_storage.clone(), workspace_trust::Startup {
         // workspaceTrust.ts isWorkspaceTrustEnabled: only an explicit false turns the setting off.
-        enabled: !args.iter().any(|arg| arg == "--disable-workspace-trust") && setting("security.workspace.trust.enabled") != Some(json!(false)),
+        enabled: !(cli_profile.disable_workspace_trust || args.iter().any(|arg| arg == "--disable-workspace-trust")) && setting("security.workspace.trust.enabled") != Some(json!(false)),
         workspace: workspace.as_ref(),
         empty_window_trusted: setting("security.workspace.trust.emptyWindow") == Some(json!(true)),
         workspace_storage: &mut storage.workspace.lock().unwrap(),
