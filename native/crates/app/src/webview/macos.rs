@@ -504,7 +504,8 @@ define_class!(
         fn run_open_panel(&self, web_view: &WKWebView, parameters: &WKOpenPanelParameters, _frame: &WKFrameInfo, completion_handler: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>) {
             // SAFETY: WebKit passes valid parameters on the main thread; both getters return a BOOL.
             let (folders, multiple) = unsafe { (parameters.allowsDirectories(), parameters.allowsMultipleSelection()) };
-            let dialog = crate::file_dialog::FileDialog { files: true, folders, multiple, ..Default::default() };
+            // A directory input (`webkitdirectory`) picks folders only, as Chromium's SELECT_UPLOAD_FOLDER does.
+            let dialog = crate::file_dialog::FileDialog { files: !folders, folders, multiple, ..Default::default() };
             // WebKit expects the handler called once, maybe after this method returns: the copy lives until then.
             let completion = completion_handler.copy();
             crate::file_dialog::show_webview_open_panel(web_view.window(), dialog, move |urls| {
