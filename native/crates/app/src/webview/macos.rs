@@ -511,18 +511,24 @@ define_class!(
         fn run_open_panel(&self, web_view: &WKWebView, parameters: &WKOpenPanelParameters, _frame: &WKFrameInfo, completion_handler: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>) {
             // SAFETY: WebKit passes valid parameters on the main thread; both getters return a BOOL.
             let (folders, multiple) = unsafe { (parameters.allowsDirectories(), parameters.allowsMultipleSelection()) };
-            // A directory input (`webkitdirectory`) picks folders only, as Chromium's SELECT_UPLOAD_FOLDER does.
-            let dialog = crate::file_dialog::FileDialog { files: !folders, folders, multiple, ..Default::default() };
             // WebKit expects the handler called once, maybe after this method returns: the copy lives until then.
             let completion = completion_handler.copy();
-            crate::file_dialog::show_webview_open_panel(web_view.window(), dialog, move |urls| {
-                // nil for a cancel; `urls` outlives the call.
-                let pointer = urls.as_ref().map_or(std::ptr::null_mut(), |urls| Retained::as_ptr(urls).cast_mut());
-                completion.call((pointer,));
-            });
+            crate::file_dialog::show_webview_open_panel(web_view.window(), open_panel_dialog(folders, multiple), move |urls| answer_open_panel(&completion, urls));
         }
     }
 );
+
+/// The open panel of a file input: a directory input (`webkitdirectory`) picks folders only, as Chromium's
+/// SELECT_UPLOAD_FOLDER does, any other input files only.
+fn open_panel_dialog(folders: bool, multiple: bool) -> crate::file_dialog::FileDialog {
+    crate::file_dialog::FileDialog { files: !folders, folders, multiple, ..Default::default() }
+}
+
+/// Hands WebKit the picked URLs, or nil for a cancel; `urls` outlives the call.
+fn answer_open_panel(completion: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>, urls: Option<Retained<NSArray<NSURL>>>) {
+    let pointer = urls.as_ref().map_or(std::ptr::null_mut(), |urls| Retained::as_ptr(urls).cast_mut());
+    completion.call((pointer,));
+}
 
 impl UIDelegate {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
@@ -679,12 +685,16 @@ extern "C-unwind" fn handles_url_scheme(class: &AnyClass, selector: Sel, scheme:
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use block2::RcBlock;
     use objc2::runtime::NSObject;
     use objc2::{ClassType, sel};
-    use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
+    use objc2_foundation::{NSArray, NSOperatingSystemVersion, NSProcessInfo, NSString, NSURL};
     use objc2_web_kit::WKWebView;
 
-    use super::set_inspectable;
+    use super::{UIDelegate, answer_open_panel, open_panel_dialog, set_inspectable};
 
     /// WKWebView on macOS 13.0 to 13.2 has no `setInspectable:`, as a plain NSObject has none: the message would raise
     /// and abort the test (rscode#351, rscode#353).
@@ -698,5 +708,41 @@ mod tests {
     fn web_view_has_set_inspectable_from_macos_13_3() {
         let from_13_3 = NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion { majorVersion: 13, minorVersion: 3, patchVersion: 0 });
         assert_eq!(WKWebView::class().instance_method(sel!(setInspectable:)).is_some(), from_13_3);
+    }
+
+    /// `<input type=file webkitdirectory>` picks folders only and a plain input files only, as Chromium's
+    /// select_file_dialog_mac does; `multiple` passes through.
+    #[test]
+    fn a_directory_input_picks_folders_only() {
+        let folder = open_panel_dialog(true, false);
+        assert_eq!((folder.files, folder.folders, folder.multiple), (false, true, false));
+        let files = open_panel_dialog(false, true);
+        assert_eq!((files.files, files.folders, files.multiple), (true, false, true));
+    }
+
+    /// Without `runOpenPanelWithParameters` WebKit on macOS acts as if the user cancelled, so a file input does
+    /// nothing (rscode#1446).
+    #[test]
+    fn the_ui_delegate_answers_a_file_input() {
+        assert!(UIDelegate::class().instance_method(sel!(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:)).is_some());
+    }
+
+    /// The picked file reaches WebKit's completion handler, and a cancel completes it with nil.
+    #[test]
+    fn picked_files_reach_the_page_and_a_cancel_hands_back_nil() {
+        let path = std::env::temp_dir().join(format!("rscode-open-panel-{}.txt", std::process::id()));
+        std::fs::write(&path, "picked").unwrap();
+        let answers: Rc<RefCell<Vec<Option<Vec<String>>>>> = Rc::default();
+        let record = answers.clone();
+        let completion = RcBlock::new(move |urls: *mut NSArray<NSURL>| {
+            // SAFETY: `answer_open_panel` passes null or an NSArray it keeps alive for the call.
+            let urls = unsafe { urls.as_ref() };
+            record.borrow_mut().push(urls.map(|urls| urls.iter().filter_map(|url| url.path()).map(|path| path.to_string()).collect()));
+        });
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        answer_open_panel(&completion, Some(NSArray::from_retained_slice(&[url])));
+        answer_open_panel(&completion, None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(*answers.borrow(), vec![Some(vec![path.to_string_lossy().into_owned()]), None]);
     }
 }
