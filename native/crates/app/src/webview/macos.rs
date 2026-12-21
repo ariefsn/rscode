@@ -3,6 +3,7 @@
 //! Two seams differ from Electron: a WKURLSchemeHandler on `https` answers what the service worker answers there
 //! (the host page files and `https://*.vscode-resource.vscode-cdn.net` resources, other https through NSURLSession),
 //! and a WKScriptMessageHandler stands in for the window `message` event that hands the host the MessagePort.
+//! A WKUIDelegate shows the open panel for an `<input type=file>`, which Chromium's FileSelectHelper shows in Electron.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -16,8 +17,8 @@ pub use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, Bool, Imp, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{NSView, NSWindow};
-use objc2_foundation::{NSData, NSDictionary, NSError, NSHTTPURLResponse, NSObjectNSKeyValueCoding, NSOperationQueue, NSPoint, NSRect, NSSize, NSString, NSURLResponse, NSURLSession, NSURLSessionConfiguration};
-use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKScriptMessage, WKScriptMessageHandler, WKURLSchemeHandler, WKURLSchemeTask, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSError, NSHTTPURLResponse, NSObjectNSKeyValueCoding, NSOperationQueue, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLResponse, NSURLSession, NSURLSessionConfiguration};
+use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKFrameInfo, WKOpenPanelParameters, WKScriptMessage, WKScriptMessageHandler, WKUIDelegate, WKURLSchemeHandler, WKURLSchemeTask, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::{BRIDGE_SCRIPT, HOST_SCHEME, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, Resources, Response, Webview, is_host_page};
@@ -33,6 +34,8 @@ pub(super) struct Native {
     /// The window the element shows in. An element only resolves in the window that made it, so the element is
     /// remade (`Native::reattach`) when the webview's editor body is drawn in another.
     window: Option<gpui::AnyWindowHandle>,
+    /// The view's UI delegate, which it does not retain (`uiDelegate` is weak).
+    _ui: Retained<UIDelegate>,
 }
 
 /// WebKit needs AppKit's main thread, which unit tests do not run on.
@@ -42,27 +45,27 @@ pub fn supported() -> bool {
 
 impl Native {
     pub(super) fn new(window: &Window, resources: Rc<Resources>, url: String) -> Self {
-        let view = web_view(resources, url);
+        let (view, _ui) = web_view(resources, url);
         view.setHidden(true);
         gpui_view(window).addSubview(&view);
-        Native { view, element: None, window: None }
+        Native { view, element: None, window: None, _ui }
     }
 
     /// A webview GPUI draws as an element of the window's content, where elements painted after it cover it and the
     /// cursor is the page's while the pointer is over it. A child view of GPUI's view, as `new` makes, shows GPUI's
     /// arrow there: GPUI's cursor rect covers the whole window.
     pub(super) fn element(window: &mut Window, cx: &mut App, resources: Rc<Resources>, url: String) -> Self {
-        let view = web_view(resources, url);
+        let (view, _ui) = web_view(resources, url);
         let handle = Window::window_handle(window);
         // SAFETY: `view` is a live WKWebView, an NSView, made above and in no view hierarchy. GPUI retains it until the
         // last clone of the element drops; this file leaves its frame, hidden state and superview to GPUI then (`hide`,
         // `release_keyboard`, `Drop`).
         match unsafe { NativeView::new(NonNull::from(&*view).cast(), window, cx) } {
-            Ok(element) => Native { view, element: Some(element), window: Some(handle) },
+            Ok(element) => Native { view, element: Some(element), window: Some(handle), _ui },
             Err(_) => {
                 view.setHidden(true);
                 gpui_view(window).addSubview(&view);
-                Native { view, element: None, window: None }
+                Native { view, element: None, window: None, _ui }
             }
         }
     }
@@ -203,8 +206,9 @@ impl Native {
     }
 }
 
-/// A WKWebView loading `url`, with the scheme and message handlers that answer it.
-fn web_view(resources: Rc<Resources>, url: String) -> View {
+/// A WKWebView loading `url`, with the scheme and message handlers that answer it, and its UI delegate, which the
+/// caller keeps alive as long as the view.
+fn web_view(resources: Rc<Resources>, url: String) -> (View, Retained<UIDelegate>) {
     let mtm = MainThreadMarker::new().expect("webviews live on the main thread");
     allow_https_scheme_handler();
     // SAFETY: `mtm` proves the main thread, where WebKit objects are made.
@@ -247,6 +251,9 @@ fn web_view(resources: Rc<Resources>, url: String) -> View {
         view.setValue_forKey(Some(no), &NSString::from_str("drawsBackground"));
     }
     set_inspectable(&view);
+    let ui = UIDelegate::new(mtm);
+    // SAFETY: main thread; the view holds the delegate weakly, and `Native` keeps it alive as long as the view.
+    unsafe { view.setUIDelegate(Some(ProtocolObject::from_ref(&*ui))) };
 
     let url = objc2_foundation::NSURL::URLWithString(&NSString::from_str(&url)).expect("host page URL");
     let request = objc2_foundation::NSURLRequest::requestWithURL(&url);
@@ -265,7 +272,7 @@ fn web_view(resources: Rc<Resources>, url: String) -> View {
     // SAFETY: the store copies the block; the strings are alive for the call.
     unsafe { store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(Some(&NSString::from_str("http-loopback-only")), Some(&NSString::from_str(HTTP_LOOPBACK_ONLY_RULES)), Some(&loaded)) };
     // The scheme and message handlers are retained by the configuration the view copied.
-    view
+    (view, ui)
 }
 
 /// Lets Safari's Web Inspector attach to `view`. WKWebView has `setInspectable:` from macOS 13.3 (WKWebView.h), and the
@@ -478,6 +485,43 @@ define_class!(
         }
     }
 );
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CodeGpuiWebviewUIDelegate"]
+    struct UIDelegate;
+
+    // SAFETY: the superclass is NSObject, which implements NSObjectProtocol.
+    unsafe impl NSObjectProtocol for UIDelegate {}
+
+    // SAFETY: the method below has the selector and signature WKUIDelegate declares.
+    unsafe impl WKUIDelegate for UIDelegate {
+        /// An `<input type=file>` in the page: the open panel, as a sheet on the view's window. Without this method WebKit
+        /// on macOS acts as if the user cancelled (WKUIDelegate.h), so the input did nothing (rscode#1446). The input's
+        /// `accept` types are not in WKOpenPanelParameters' public API, so every file may be picked, as in Safari.
+        #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
+        fn run_open_panel(&self, web_view: &WKWebView, parameters: &WKOpenPanelParameters, _frame: &WKFrameInfo, completion_handler: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>) {
+            // SAFETY: WebKit passes valid parameters on the main thread; both getters return a BOOL.
+            let (folders, multiple) = unsafe { (parameters.allowsDirectories(), parameters.allowsMultipleSelection()) };
+            let dialog = crate::file_dialog::FileDialog { files: true, folders, multiple, ..Default::default() };
+            // WebKit expects the handler called once, maybe after this method returns: the copy lives until then.
+            let completion = completion_handler.copy();
+            crate::file_dialog::show_webview_open_panel(web_view.window(), dialog, move |urls| {
+                // nil for a cancel; `urls` outlives the call.
+                let pointer = urls.as_ref().map_or(std::ptr::null_mut(), |urls| Retained::as_ptr(urls).cast_mut());
+                completion.call((pointer,));
+            });
+        }
+    }
+);
+
+impl UIDelegate {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        // SAFETY: `init` of NSObject on an object of this class, which has no ivars.
+        unsafe { msg_send![Self::alloc(mtm), init] }
+    }
+}
 
 struct MessageState {
     resources: Rc<Resources>,
