@@ -33,6 +33,9 @@ pub(super) fn show_open_dialog(mut dialog: FileDialog, cx: &App) -> oneshot::Rec
 pub(crate) fn show_webview_open_panel(window: Option<Retained<NSWindow>>, mut dialog: FileDialog, done: impl FnOnce(Option<Retained<NSArray<NSURL>>>) + 'static) {
     let mtm = MainThreadMarker::new().expect("dialogs open on the main thread");
     let (panel, format) = open_panel(&mut dialog, mtm);
+    // No New Folder, unlike the workbench's pickers (`createDirectory`): Chromium's select_file_dialog_bridge.mm turns it
+    // off for an upload folder and leaves NSOpenPanel's default, off, for a file open.
+    panel.setCanCreateDirectories(false);
     let reader = panel.clone();
     let start = prepare(&dialog, &panel, format, window, move |ok| done(ok.unwrap_or(false).then(|| reader.URLs())));
     if let Some(start) = start {
