@@ -660,6 +660,15 @@ impl Workbench {
                 }
                 window.blur(cx);
             }
+            // The page focused itself without the keyboard (webview/page_focus.js): as in Electron, where the content frame
+            // takes the focus from the workbench's document.
+            "request-focus" => {
+                if let Some(focus) = panel.webview.as_ref().and_then(|webview| webview.focus_handle(cx))
+                    && self.page_may_take_focus(&event.id)
+                {
+                    self.focus_webview_element(&event.id, focus, window, cx);
+                }
+            }
             "did-keydown" => {
                 let element = panel.has_element();
                 if element && panel.view_type == "vscode.markdown.editor" && self.context_keys.get("markdownEditorFocus") == Some(&Value::Bool(true))
@@ -733,6 +742,30 @@ impl Workbench {
         if supported {
             let options = OpenOptions { allow_commands, from_workspace: true, contributed_openers: ContributedOpeners::Any, ..OpenOptions::default() };
             drop(self.open_link(Target::Text(link.into()), options, window, cx));
+        }
+    }
+
+    /// Whether a panel's page may take the focus itself: while it shows (upstream hides a hidden webview's frame, whose
+    /// elements then take no focus), and not from its own context menu.
+    fn page_may_take_focus(&self, handle: &str) -> bool {
+        if self.context_menu.is_some() && self.webview_panels.context_menu_panel.as_deref() == Some(handle) {
+            return false;
+        }
+        self.webview_panels.panels.iter().find(|panel| panel.handle == handle).is_some_and(|panel| match panel.scheme == WEBVIEW_VIEW_SCHEME {
+            true => self.visible_webview_views().contains(&panel.path),
+            false => self.visible_editor_documents().iter().any(|visible| panel.covers(visible)),
+        })
+    }
+
+    /// Focuses a webview's element in the window that shows it: a panel's group may be in an auxiliary window, while the
+    /// webviews' events run in the main one.
+    fn focus_webview_element(&self, handle: &str, focus: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.webview_editor_group(handle).and_then(|(group, _)| self.group_window(group));
+        match target.filter(|target| *target != window.window_handle()) {
+            Some(target) => cx.defer(move |cx| {
+                let _ = target.update(cx, |_, window, cx| window.focus(&focus, cx));
+            }),
+            None => window.focus(&focus, cx),
         }
     }
 
@@ -1437,6 +1470,28 @@ mod tests {
             workbench.handle_webview_event(WebviewEvent { id: "h1".into(), channel: "did-focus".into(), data: Value::Null, read: None }, window, cx);
             assert!(workbench.context_menu.is_some() && window.focused(cx).is_some(), "the right click's late did-focus leaves the focus in the menu");
         });
+    }
+
+    /// An extension's page that focuses itself (rscode#2099) takes the focus while its panel shows, not from a hidden tab
+    /// and not from its own context menu.
+    #[gpui::test]
+    fn a_page_takes_the_focus_only_while_it_shows(cx: &mut gpui::TestAppContext) {
+        let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
+        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), crate::default_settings(), crate::host_sync::HostSync::new(std::sync::mpsc::channel().0), cx));
+        let init = json!({ "title": "Chat", "panelOptions": { "retainContextWhenHidden": true }, "webviewOptions": {} });
+        let may_take = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| ["h1", "h2"].map(|handle| workbench.page_may_take_focus(handle)));
+        for handle in ["h1", "h2"] {
+            workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_webview_request("$createWebviewPanel", &[json!({ "id": "ext" }), json!(handle), json!("chat"), init.clone(), json!({ "viewColumn": 0 })], window, cx)));
+        }
+        assert_eq!(may_take(cx), [false, true], "h2's tab covers h1's");
+
+        workbench.update_in(cx, |workbench, window, cx| {
+            let data = json!({ "clientX": 10, "clientY": 20, "context": {} });
+            workbench.handle_webview_event(WebviewEvent { id: "h2".into(), channel: "did-context-menu".into(), data, read: None }, window, cx);
+        });
+        assert_eq!(may_take(cx), [false, false], "the menu keeps the focus");
     }
 
     #[gpui::test]

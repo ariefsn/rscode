@@ -27,6 +27,10 @@ use super::{BRIDGE_SCRIPT, HOST_SCHEME, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLE
 /// selection path (RenderThemeAdwaita keeps `blendWithWhite`), so Linux does not take it.
 const INPUT_COLOR_SCHEME_SCRIPT: &str = include_str!("input_color_scheme.js");
 
+/// Posts `request-focus` when an extension's page focuses itself without the keyboard, which GPUI's window refuses it
+/// (rscode#2099). Linux and Windows do not take it: their pages' own focus is not checked against the reference.
+const PAGE_FOCUS_SCRIPT: &str = include_str!("page_focus.js");
+
 /// The native view of a webview, which `place` shows.
 pub type View = Retained<WKWebView>;
 
@@ -242,6 +246,8 @@ fn web_view(resources: Rc<Resources>, url: String) -> View {
         let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(WKUserScript::alloc(mtm), &NSString::from_str(BRIDGE_SCRIPT), WKUserScriptInjectionTime::AtDocumentStart, true);
         content.addUserScript(&script);
         let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(WKUserScript::alloc(mtm), &NSString::from_str(INPUT_COLOR_SCHEME_SCRIPT), WKUserScriptInjectionTime::AtDocumentStart, true);
+        content.addUserScript(&script);
+        let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(WKUserScript::alloc(mtm), &NSString::from_str(PAGE_FOCUS_SCRIPT), WKUserScriptInjectionTime::AtDocumentStart, true);
         content.addUserScript(&script);
     }
     // SAFETY: main thread; the view copies `configuration`.
