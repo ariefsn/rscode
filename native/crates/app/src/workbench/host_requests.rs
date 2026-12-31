@@ -48,7 +48,9 @@ fn cannot_open(scheme: &str, path: &Path, detail: &str) -> Value {
 impl Workbench {
     pub(crate) fn register_decoration_type(&mut self, key: &str, options: &Value, cx: &mut Context<Self>) {
         let order = self.editors.decoration_types.values().map(|decoration_type| decoration_type.order + 1).max().unwrap_or(0);
-        self.editors.decoration_types.insert(key.to_string(), DecorationType::new(options, order));
+        if let Some(replaced) = self.editors.decoration_types.insert(key.to_string(), DecorationType::new(options, order)) {
+            self.release_gutter_icons(replaced.gutter_icons, cx);
+        }
         // The base icon shows under the theme kinds whose own object has none.
         let themed = [icon_rule(&options["light"]), icon_rule(&options["dark"])];
         let unthemed = themed.each_ref().map(Option::is_none);
@@ -56,15 +58,19 @@ impl Workbench {
         for (rule, kinds, themed) in rules {
             let Some((source, size)) = rule.filter(|_| kinds != [false, false]) else { continue };
             match source {
-                IconSource::Bytes(bytes) => self.set_gutter_icon(key, kinds, GutterIcon::new(bytes, size, themed)),
+                IconSource::Bytes(bytes) => self.set_gutter_icon(key, kinds, GutterIcon::new(bytes, size, themed), cx),
                 // shortcut: the file service reads no `https` icon, which upstream's CSS loads; fetch it if an extension uses one.
                 IconSource::File(resource) => {
-                    let (key, bytes) = (key.to_string(), self.host.read_file(resource));
+                    let (key, bytes, start) = (key.to_string(), self.host.read_file(resource), self.extension_host_starts);
                     cx.spawn(async move |workbench, cx| {
                         let Ok(Ok(bytes)) = bytes.await else { return };
                         let icon = GutterIcon::new(bytes, size, themed);
                         let _ = workbench.update(cx, |workbench, cx| {
-                            workbench.set_gutter_icon(&key, kinds, icon);
+                            // A restarted host counts its keys from the start again.
+                            if !workbench.is_current_host(start) {
+                                return;
+                            }
+                            workbench.set_gutter_icon(&key, kinds, icon, cx);
                             cx.notify();
                         });
                     })
@@ -76,15 +82,41 @@ impl Workbench {
     }
 
     /// Sets the icon of a registered type under the light and the dark theme kinds of `kinds`.
-    fn set_gutter_icon(&mut self, key: &str, kinds: [bool; 2], icon: Option<GutterIcon>) {
+    fn set_gutter_icon(&mut self, key: &str, kinds: [bool; 2], icon: Option<GutterIcon>, cx: &mut Context<Self>) {
         let Some(decoration_type) = self.editors.decoration_types.get_mut(key) else { return };
-        for (slot, _) in decoration_type.gutter_icons.iter_mut().zip(kinds).filter(|(_, shown)| *shown) {
-            slot.clone_from(&icon);
+        let mut replaced = [None, None];
+        for ((slot, old), _) in decoration_type.gutter_icons.iter_mut().zip(&mut replaced).zip(kinds).filter(|(_, shown)| *shown) {
+            if let Some(icon) = &icon {
+                icon.image.claim_asset(cx);
+            }
+            *old = std::mem::replace(slot, icon.clone());
+        }
+        self.release_gutter_icons(replaced, cx);
+    }
+
+    /// Frees the decoded images of icons no type has any more: GPUI keeps both an image it decoded and its texture
+    /// until told otherwise.
+    fn release_gutter_icons(&self, icons: [Option<GutterIcon>; 2], cx: &mut Context<Self>) {
+        for image in icons.into_iter().flatten().map(|icon| icon.image) {
+            let used = self.editors.decoration_types.values().flat_map(|decoration_type| decoration_type.gutter_icons.iter().flatten()).any(|icon| icon.image.id() == image.id());
+            // Deferred, because the texture is found through a window, and this one is being updated.
+            cx.defer(move |cx| {
+                if let Some(window) = cx.windows().first().filter(|_| !used) {
+                    let _ = window.update(cx, |_, window, cx| {
+                        if let Some(rendered) = image.clone().get_render_image(window, cx) {
+                            cx.drop_image(rendered, Some(window));
+                        }
+                    });
+                }
+                image.release_asset(cx);
+            });
         }
     }
 
     pub(crate) fn remove_decoration_type(&mut self, key: &str, cx: &mut Context<Self>) {
-        self.editors.decoration_types.remove(key);
+        if let Some(removed) = self.editors.decoration_types.remove(key) {
+            self.release_gutter_icons(removed.gutter_icons, cx);
+        }
         for editor in self.editors.all_editors_mut() {
             editor.replace_decorations(key, Vec::new());
         }

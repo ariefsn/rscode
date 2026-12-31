@@ -23,6 +23,9 @@ fn a_document_uri_is_normalized_before_it_opens() {
     for path in ["/ws//a b.txt", "/ws/./a b.txt", "/ws/x/../a b.txt", "//ws/a b.txt"] {
         assert_eq!(normalized(path), json!({ "$mid": 1, "scheme": "file", "path": "/ws/a b.txt", "query": "q" }));
     }
+    let mut provided = json!({ "$mid": 1, "scheme": "memfs", "path": "/x:" });
+    normalize_document_uri(&mut provided);
+    assert_eq!(provided["path"], "/x:", "a drive is a folder name for another scheme");
     assert_eq!(normalized("/ws/a.txt")["external"], "file:///ws/a.txt", "a normal path keeps its URI as it is");
 }
 

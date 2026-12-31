@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use config::uri::normalize_path as normalize;
+use config::uri::normalize_path;
 use futures::channel::oneshot;
 use gpui::{Context, Window};
 
@@ -947,6 +947,15 @@ fn remove_trailing_separator(path: &str) -> String {
         true => path[..path.len() - 1].to_owned(),
         false => path.to_owned(),
     }
+}
+
+/// POSIX `normalize`; on Windows a drive alone is its root folder.
+fn normalize(path: &str) -> String {
+    let mut normalized = normalize_path(path);
+    if cfg!(windows) && normalized.len() == 3 && normalized.ends_with(':') {
+        normalized.push('/');
+    }
+    normalized
 }
 
 /// `resources.joinPath`: POSIX `join`, normalized, the trailing slash kept.

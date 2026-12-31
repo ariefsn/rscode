@@ -209,8 +209,66 @@ fn a_decorations_gutter_icon_is_drawn_in_the_glyph_margin(cx: &mut TestAppContex
     assert_eq!((f32::from(cell.size.width), f32::from(cell.size.height)), (line_height, line_height));
     request("$trySetDecorationsFast", vec![json!(id), json!("bookmark"), json!([1, 2, 2, 2])], cx);
     assert_eq!(shown(cx), [true, true, false]);
+    // The pointer's breakpoint hint leaves the icon, and a breakpoint covers it.
+    let uri = crate::debug::uri_string(&file_uri(&dir.join("far.js")));
+    workbench.update(cx, |workbench, _| workbench.debug_view.hint = Some((uri, 0)));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(shown(cx), [true, true, false]);
+    workbench.update(cx, |workbench, _| drop(workbench.debug.model.add_breakpoints(&file_uri(&dir.join("far.js")), vec![crate::debug::BreakpointData::at(1)])));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(shown(cx), [false, true, false]);
     request("$removeTextEditorDecorationType", vec![json!("bookmark")], cx);
     assert_eq!(shown(cx), [false; 3]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// GPUI keeps a decoded image until it is released: two types share the one of equal bytes, and the last one frees it.
+#[gpui::test]
+fn a_gutter_icons_image_goes_with_the_last_type_that_has_it(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("decorations-gutter-icon-cache", cx);
+    open(&workbench, vec![file_uri(&dir.join("far.js"))], cx).unwrap();
+    let id = workbench.read_with(cx, |workbench, _| crate::host_sync::snapshot_id(workbench.editors.active().unwrap()));
+    let request = |method: &str, args: Vec<Value>, cx: &mut VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request("MainThreadTextEditors", method, &args, window, cx)).unwrap();
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    };
+    let options = json!({ "gutterIconPath": { "$mid": 1, "scheme": "data", "path": "image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"/>" } });
+    for key in ["one", "two"] {
+        request("$registerTextEditorDecorationType", vec![json!("probe"), json!(key), options.clone()], cx);
+        request("$trySetDecorationsFast", vec![json!(id), json!(key), json!([1, 1, 1, 1])], cx);
+    }
+    let image = workbench.read_with(cx, |workbench, _| workbench.editors.decoration_types["one"].gutter_icon(true).unwrap().image.clone());
+    let cached = |cx: &mut VisualTestContext| cx.update(|_, cx| image.is_asset_cached(cx));
+    assert!(cached(cx), "the icon is drawn");
+    request("$removeTextEditorDecorationType", vec![json!("one")], cx);
+    assert!(cached(cx), "the other type still has it");
+    // Registered again without an icon, then removed.
+    request("$registerTextEditorDecorationType", vec![json!("probe"), json!("two"), json!({})], cx);
+    assert!(!cached(cx));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The extension host's keys start again with each host: an icon file the last host asked for is not its successor's.
+#[gpui::test]
+fn a_late_gutter_icon_of_a_replaced_host_is_dropped(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("decorations-gutter-icon-late", cx);
+    std::fs::write(dir.join("dot.svg"), "<svg/>").unwrap();
+    let options = json!({ "gutterIconPath": file_uri(&dir.join("dot.svg")) });
+    let has_icon = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.decoration_types["type1"].gutter_icon(true).is_some());
+    workbench.update(cx, |workbench, cx| {
+        workbench.register_decoration_type("type1", &options, cx);
+        workbench.extension_host_starts += 1;
+        workbench.register_decoration_type("type1", &json!({}), cx);
+    });
+    cx.run_until_parked();
+    assert!(!has_icon(cx));
+    workbench.update(cx, |workbench, cx| workbench.register_decoration_type("type1", &options, cx));
+    cx.run_until_parked();
+    assert!(has_icon(cx), "the running host's icon");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

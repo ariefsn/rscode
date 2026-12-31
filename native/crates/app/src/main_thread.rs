@@ -27,7 +27,10 @@ mod tests;
 /// looks the document up under the URI of the answer, and `/ws//a.txt` opens `/ws/a.txt` (rscode#2090).
 fn normalize_document_uri(uri: &mut Value) {
     let Some(path) = uri["path"].as_str().filter(|path| path.starts_with('/')) else { return };
-    let normalized = config::uri::normalize_path(path);
+    let normalized = match uri["scheme"].as_str() {
+        Some("file") => config::uri::normalize_file_path(uri["authority"].as_str().unwrap_or_default(), path),
+        _ => config::uri::normalize_path(path),
+    };
     if normalized != path {
         uri["path"] = json!(normalized);
         // What `URI.toJSON` cached of the old path, which `URI.revive` would take over it.

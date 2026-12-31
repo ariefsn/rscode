@@ -88,7 +88,10 @@ pub fn image_format(bytes: &[u8]) -> Option<ImageFormat> {
         [0xFF, 0xD8, ..] => Some(ImageFormat::Jpeg),
         [b'G', b'I', b'F', ..] => Some(ImageFormat::Gif),
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some(ImageFormat::Webp),
-        _ if String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).contains("<svg") => Some(ImageFormat::Svg),
+        [b'B', b'M', ..] => Some(ImageFormat::Bmp),
+        [0, 0, 1, 0, ..] => Some(ImageFormat::Ico),
+        // A comment or a doctype of any length can come before the root element.
+        _ if bytes.windows(4).any(|window| window == b"<svg") => Some(ImageFormat::Svg),
         _ => None,
     }
 }
@@ -139,6 +142,18 @@ mod tests {
             BackgroundSize::AUTO,
             BackgroundSize::Lengths(Some(CssLength::Px(8.)), Some(CssLength::Px(9.))),
         ]);
+    }
+
+    /// Chromium's CSS background draws each of these, however late an SVG's root element comes.
+    #[test]
+    fn the_format_is_told_by_the_content() {
+        let commented = format!("<!--{}--><svg/>", "x".repeat(520));
+        assert_eq!(image_format(commented.as_bytes()), Some(ImageFormat::Svg));
+        assert_eq!(image_format(b"BM\x3a\0\0\0"), Some(ImageFormat::Bmp));
+        assert_eq!(image_format(&[0, 0, 1, 0, 1, 0]), Some(ImageFormat::Ico));
+        assert_eq!(image_format(&[0, 0, 2, 0, 1, 0]), None, "a cursor");
+        assert_eq!(image_format("x".repeat(600).as_bytes()), None);
+        assert_eq!(image_format(b""), None);
     }
 
     /// Chromium draws `background-size: auto` at the image's own size, and fits an SVG that has none into the box.
