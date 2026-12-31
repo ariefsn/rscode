@@ -30,6 +30,7 @@ pub mod clipboard;
 pub mod commands;
 pub mod cursor_undo;
 pub mod decoration_types;
+pub mod gutter_icon;
 mod comment;
 pub(crate) mod cursor;
 pub mod drag_and_drop;

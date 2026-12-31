@@ -176,6 +176,44 @@ fn decoration_types_set_and_remove_editor_decorations(cx: &mut TestAppContext) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// abstractCodeEditorService.ts `getCSSTextForModelDecorationGlyphMarginClassName`: `gutterIconPath` is drawn in the
+/// glyph margin of each line of the decoration, centered at its own size (rscode#2090, the Bookmarks extension).
+#[gpui::test]
+fn a_decorations_gutter_icon_is_drawn_in_the_glyph_margin(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("decorations-gutter-icon", cx);
+    open(&workbench, vec![file_uri(&dir.join("far.js"))], cx).unwrap();
+    std::fs::write(dir.join("dot.svg"), "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'/>").unwrap();
+    let id = workbench.read_with(cx, |workbench, _| crate::host_sync::snapshot_id(workbench.editors.active().unwrap()));
+    let request = |method: &str, args: Vec<Value>, cx: &mut VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request("MainThreadTextEditors", method, &args, window, cx)).unwrap();
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    };
+    let shown = |cx: &mut VisualTestContext| ["gutter-icon-0", "gutter-icon-1", "gutter-icon-2"].map(|line| cx.debug_bounds(line).is_some());
+    let icon = |dark: bool, cx: &mut VisualTestContext| {
+        workbench.read_with(cx, |workbench, _| workbench.editors.decoration_types["bookmark"].gutter_icon(dark).map(|icon| String::from_utf8(icon.image.bytes().to_vec()).unwrap()))
+    };
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16px\" height=\"16px\"/>";
+    let data = json!({ "$mid": 1, "scheme": "data", "path": format!("image/svg+xml,{svg}") });
+    let options = json!({ "gutterIconPath": data, "light": { "gutterIconPath": file_uri(&dir.join("dot.svg")) } });
+    request("$registerTextEditorDecorationType", vec![json!("probe"), json!("bookmark"), options], cx);
+    assert_eq!(icon(true, cx).as_deref(), Some(svg));
+    assert!(icon(false, cx).unwrap().contains("width='8'"), "the light object's file");
+    assert_eq!(shown(cx), [false; 3]);
+    // The empty range at column 0 the Bookmarks extension sets, then a range of two lines.
+    request("$trySetDecorationsFast", vec![json!(id), json!("bookmark"), json!([2, 1, 2, 1])], cx);
+    assert_eq!(shown(cx), [false, true, false]);
+    let cell = cx.debug_bounds("gutter-icon-1").unwrap();
+    let line_height = workbench.read_with(cx, |workbench, _| workbench.editors.viewport.line_height);
+    assert_eq!((f32::from(cell.size.width), f32::from(cell.size.height)), (line_height, line_height));
+    request("$trySetDecorationsFast", vec![json!(id), json!("bookmark"), json!([1, 2, 2, 2])], cx);
+    assert_eq!(shown(cx), [true, true, false]);
+    request("$removeTextEditorDecorationType", vec![json!("bookmark")], cx);
+    assert_eq!(shown(cx), [false; 3]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// abstractCodeEditorService.ts `_collectOutlineSettingsCSSText`: a CSS outline is drawn outside the range's box,
 /// `outlineWidth` wide on each side, where a border would sit inside it.
 #[gpui::test]

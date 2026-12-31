@@ -9,7 +9,22 @@ use exthost::session::Session;
 use exthost::{ExtensionHost, Inbox, proxy_id};
 use serde_json::json;
 
-use super::WorkbenchMainThread;
+use super::{WorkbenchMainThread, normalize_document_uri};
+
+/// uriIdentityService.ts `asCanonicalUri`: the Bookmarks extension opens `<folder>//<file>`, and `openTextDocument`
+/// rejects when the answer is not the URI the extension host knows the document by (rscode#2090).
+#[test]
+fn a_document_uri_is_normalized_before_it_opens() {
+    let normalized = |path: &str| {
+        let mut uri = json!({ "$mid": 1, "scheme": "file", "path": path, "external": format!("file://{path}"), "query": "q" });
+        normalize_document_uri(&mut uri);
+        uri
+    };
+    for path in ["/ws//a b.txt", "/ws/./a b.txt", "/ws/x/../a b.txt", "//ws/a b.txt"] {
+        assert_eq!(normalized(path), json!({ "$mid": 1, "scheme": "file", "path": "/ws/a b.txt", "query": "q" }));
+    }
+    assert_eq!(normalized("/ws/a.txt")["external"], "file:///ws/a.txt", "a normal path keeps its URI as it is");
+}
 
 /// mainThreadLanguageFeatures.ts `$resolvePasteFileData`: the bytes of the data transfer's file, read on the session
 /// thread once the workbench named the file.

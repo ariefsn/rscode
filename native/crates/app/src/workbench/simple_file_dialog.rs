@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use config::uri::normalize_path as normalize;
 use futures::channel::oneshot;
 use gpui::{Context, Window};
 
@@ -954,24 +955,6 @@ fn join_path(base: &str, fragment: &str) -> String {
         true => normalize(base),
         false => normalize(&format!("{base}/{fragment}")),
     }
-}
-
-/// POSIX `normalize` of an absolute path: `.` and `..` resolved, a trailing slash kept.
-fn normalize(path: &str) -> String {
-    let mut segments: Vec<&str> = Vec::new();
-    for segment in path.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => _ = segments.pop(),
-            _ => segments.push(segment),
-        }
-    }
-    let mut result = format!("/{}", segments.join("/"));
-    let drive_only = cfg!(windows) && segments.len() == 1 && segments[0].len() == 2 && segments[0].ends_with(':');
-    if (path.ends_with('/') && !segments.is_empty()) || drive_only {
-        result.push('/');
-    }
-    result
 }
 
 /// POSIX `relative` between absolute paths.

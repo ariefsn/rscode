@@ -28,7 +28,8 @@ use crate::editor::{
     on_disk, selections_after, split_fragment, split_query, text_between, uri_string,
 };
 use crate::commands::Outcome;
-use crate::editor::decoration_types::TextDecoration;
+use crate::editor::decoration_types::{DecorationType, TextDecoration};
+use crate::editor::gutter_icon::{GutterIcon, IconSource, icon_rule};
 use crate::editor::injected_text::InjectionOwner;
 use crate::languages::Languages;
 use crate::host_sync::snapshot_id;
@@ -45,6 +46,43 @@ fn cannot_open(scheme: &str, path: &Path, detail: &str) -> Value {
 }
 
 impl Workbench {
+    pub(crate) fn register_decoration_type(&mut self, key: &str, options: &Value, cx: &mut Context<Self>) {
+        let order = self.editors.decoration_types.values().map(|decoration_type| decoration_type.order + 1).max().unwrap_or(0);
+        self.editors.decoration_types.insert(key.to_string(), DecorationType::new(options, order));
+        // The base icon shows under the theme kinds whose own object has none.
+        let themed = [icon_rule(&options["light"]), icon_rule(&options["dark"])];
+        let unthemed = themed.each_ref().map(Option::is_none);
+        let rules = [(icon_rule(options), unthemed, false)].into_iter().chain(themed.into_iter().zip([[true, false], [false, true]]).map(|(rule, kinds)| (rule, kinds, true)));
+        for (rule, kinds, themed) in rules {
+            let Some((source, size)) = rule.filter(|_| kinds != [false, false]) else { continue };
+            match source {
+                IconSource::Bytes(bytes) => self.set_gutter_icon(key, kinds, GutterIcon::new(bytes, size, themed)),
+                // shortcut: the file service reads no `https` icon, which upstream's CSS loads; fetch it if an extension uses one.
+                IconSource::File(resource) => {
+                    let (key, bytes) = (key.to_string(), self.host.read_file(resource));
+                    cx.spawn(async move |workbench, cx| {
+                        let Ok(Ok(bytes)) = bytes.await else { return };
+                        let icon = GutterIcon::new(bytes, size, themed);
+                        let _ = workbench.update(cx, |workbench, cx| {
+                            workbench.set_gutter_icon(&key, kinds, icon);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Sets the icon of a registered type under the light and the dark theme kinds of `kinds`.
+    fn set_gutter_icon(&mut self, key: &str, kinds: [bool; 2], icon: Option<GutterIcon>) {
+        let Some(decoration_type) = self.editors.decoration_types.get_mut(key) else { return };
+        for (slot, _) in decoration_type.gutter_icons.iter_mut().zip(kinds).filter(|(_, shown)| *shown) {
+            slot.clone_from(&icon);
+        }
+    }
+
     pub(crate) fn remove_decoration_type(&mut self, key: &str, cx: &mut Context<Self>) {
         self.editors.decoration_types.remove(key);
         for editor in self.editors.all_editors_mut() {

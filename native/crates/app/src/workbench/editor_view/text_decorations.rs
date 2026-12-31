@@ -6,13 +6,15 @@
 use std::borrow::Cow;
 use std::ops::{Range, RangeInclusive};
 
-use gpui::{AnyElement, Div, FontStyle, FontWeight, HighlightStyle, Rgba, StrikethroughStyle, UnderlineStyle, div, prelude::*, px};
+use gpui::{AnyElement, Div, FontStyle, FontWeight, HighlightStyle, ObjectFit, Rgba, StrikethroughStyle, UnderlineStyle, div, img, prelude::*, px};
 use serde_json::json;
 
 use super::Workbench;
 use super::css_color::css_color;
 use crate::editor::decoration_types::{ContentStyle, CssLength, CssValue, DecorationStyle, Stroke, TextDecoration, css_tokens, split_top_level};
+use crate::editor::gutter_icon::{BackgroundSize, GutterIcon};
 use crate::editor::injected_text::{InjectedText, InjectionOwner, LineLayout, WrapWidth};
+use crate::editor::word_wrap::Segment;
 use crate::editor::{OpenEditor, Position, expand_tabs};
 use crate::workbench::content_hover::{Anchor, Part, PartContent, Participant};
 use crate::theme::{color_mix, over};
@@ -129,6 +131,42 @@ impl Workbench {
     /// at these.
     pub(in crate::workbench) fn decorations_on(editor: &OpenEditor, lines: RangeInclusive<usize>) -> Vec<&TextDecoration> {
         editor.text_decorations.iter().filter(|decoration| decoration.start.line <= *lines.end() && *lines.start() <= decoration.end.line).collect()
+    }
+
+    /// The decorations among `decorations` with a `gutterIconPath`, taken once per frame: most editors have none.
+    pub(in crate::workbench) fn gutter_icon_decorations<'a>(&'a self, decorations: &[&'a TextDecoration]) -> Vec<(&'a TextDecoration, usize, &'a GutterIcon)> {
+        let dark = !self.theme.kind.is_light();
+        let icon = |decoration: &'a TextDecoration| {
+            let decoration_type = self.editors.decoration_types.get(&decoration.key)?;
+            Some((decoration, decoration_type.order, decoration_type.gutter_icon(dark)?))
+        };
+        decorations.iter().filter_map(|decoration| icon(decoration)).collect()
+    }
+
+    /// The icon in the glyph margin of a view line: glyphMargin.ts gives each view line of a range the class names of
+    /// all its types, whose CSS rules the more specific one wins, then the one registered first.
+    pub(super) fn gutter_icon_on<'a>(icons: &[(&TextDecoration, usize, &'a GutterIcon)], segment: &Segment) -> Option<&'a GutterIcon> {
+        let on_segment = |decoration: &TextDecoration| {
+            let starts = decoration.start.line < segment.line || (decoration.start.line == segment.line && (decoration.start.column < segment.end || segment.last));
+            let ends = decoration.end.line > segment.line || (decoration.end.line == segment.line && decoration.end.column >= segment.start);
+            starts && ends
+        };
+        icons.iter().filter(|(decoration, ..)| on_segment(decoration)).min_by_key(|(_, order, icon)| (!icon.themed, *order)).map(|(_, _, icon)| *icon)
+    }
+
+    /// The icon as a `background ... center center no-repeat` of the glyph margin's cell, which clips it.
+    pub(in crate::workbench) fn gutter_icon_element(icon: &GutterIcon, width: f32, line_height: f32, metrics: (f32, f32)) -> Div {
+        let (font_size, char_width) = metrics;
+        let image = img(icon.image.clone()).flex_none();
+        let image = match icon.size {
+            BackgroundSize::Contain => image.w(px(width)).h(px(line_height)).object_fit(ObjectFit::Contain),
+            BackgroundSize::Cover => image.w(px(width)).h(px(line_height)).object_fit(ObjectFit::Cover),
+            BackgroundSize::Lengths(image_width, image_height) => image
+                .object_fit(ObjectFit::Fill)
+                .when_some(image_width, |image, length| image.w(px(length.px(font_size, char_width, width).max(0.))))
+                .when_some(image_height, |image, length| image.h(px(length.px(font_size, char_width, line_height).max(0.)))),
+        };
+        div().absolute().inset_0().flex().items_center().justify_center().overflow_hidden().child(image)
     }
 
     /// The boxes of the decorations on model line `line`: a range spans its chars, after the injected text at its

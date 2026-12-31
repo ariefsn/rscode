@@ -23,6 +23,20 @@ use crate::workbench::text_model_resolver::ContentProviders;
 #[cfg(test)]
 mod tests;
 
+/// uriIdentityService.ts `asCanonicalUri` normalizes the path of a URI with a file system provider: the extension host
+/// looks the document up under the URI of the answer, and `/ws//a.txt` opens `/ws/a.txt` (rscode#2090).
+fn normalize_document_uri(uri: &mut Value) {
+    let Some(path) = uri["path"].as_str().filter(|path| path.starts_with('/')) else { return };
+    let normalized = config::uri::normalize_path(path);
+    if normalized != path {
+        uri["path"] = json!(normalized);
+        // What `URI.toJSON` cached of the old path, which `URI.revive` would take over it.
+        for cached in ["external", "fsPath"] {
+            uri.as_object_mut().expect("it has a path").remove(cached);
+        }
+    }
+}
+
 pub struct HostRequest {
     pub proxy: &'static str,
     pub method: String,
@@ -111,6 +125,9 @@ impl MainThread for WorkbenchMainThread {
         // host_requests.rs opens `vscode` documents: the default settings content lives in the workbench.
         let through_provider = scheme != "file" && scheme != "vscode" && capabilities.is_some();
         if method == "$tryOpenDocument" {
+            if capabilities.is_some() {
+                normalize_document_uri(&mut args[0]);
+            }
             // host_requests.rs reads the provider's bytes at 2 and whether paths ignore case at 3.
             args.resize(3, Value::Null);
             args.push(json!(capabilities.is_some_and(|capabilities| capabilities & files::PATH_CASE_SENSITIVE == 0)));

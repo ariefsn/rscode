@@ -6,6 +6,24 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::{Value, json};
 
+/// POSIX `normalize` of an absolute path: `.` and `..` resolved, a trailing slash kept.
+pub fn normalize_path(path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => _ = segments.pop(),
+            _ => segments.push(segment),
+        }
+    }
+    let mut result = format!("/{}", segments.join("/"));
+    let drive_only = cfg!(windows) && segments.len() == 1 && segments[0].len() == 2 && segments[0].ends_with(':');
+    if (path.ends_with('/') && !segments.is_empty()) || drive_only {
+        result.push('/');
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests;
 
