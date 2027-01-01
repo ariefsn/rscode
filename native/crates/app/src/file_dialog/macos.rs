@@ -8,7 +8,7 @@ use block2::RcBlock;
 use futures::channel::oneshot;
 use gpui::App;
 use icu_normalizer::ComposingNormalizerBorrowed;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSSavePanel, NSTextField, NSView, NSWindow};
@@ -17,8 +17,17 @@ use objc2_foundation::{NSArray, NSObject, NSPoint, NSRect, NSSize, NSString, NSU
 use super::{FileDialog, FileDialogLock, default_location};
 
 pub(super) fn show_open_dialog(mut dialog: FileDialog, cx: &App) -> oneshot::Receiver<Vec<PathBuf>> {
+    // "Ensure the path exists (if provided)".
+    if dialog.default_path.as_ref().is_some_and(|path| !path.exists()) {
+        dialog.default_path = None;
+    }
     let mtm = MainThreadMarker::new().expect("dialogs open on the main thread");
-    let (panel, format) = open_panel(&mut dialog, mtm);
+    let panel = open_panel(&dialog, mtm);
+    panel.setCanCreateDirectories(true);
+    let format = setup(&panel, &dialog, mtm);
+    if format.is_some() {
+        panel.setAccessoryViewDisclosed(true);
+    }
     let reader = panel.clone();
     show(&dialog, &panel, format, cx, Vec::new(), move |ok| match ok {
         true => reader.URLs().iter().filter_map(|url| url_path(&url)).collect(),
@@ -26,40 +35,29 @@ pub(super) fn show_open_dialog(mut dialog: FileDialog, cx: &App) -> oneshot::Rec
     })
 }
 
-/// The open panel of a webview's file input (`WKUIDelegate` `runOpenPanelWithParameters`), as Chromium's
-/// FileSelectHelper shows one for an `<input type=file>` in Electron: a sheet on `window`, else a panel of its own.
-/// `done` gets the picked URLs, or `None` when cancelled or when the same dialog already shows for the window, once.
-/// Shown at once: WebKit calls the delegate outside a GPUI update.
-pub(crate) fn show_webview_open_panel(window: Option<Retained<NSWindow>>, mut dialog: FileDialog, done: impl FnOnce(Option<Retained<NSArray<NSURL>>>) + 'static) {
-    let mtm = MainThreadMarker::new().expect("dialogs open on the main thread");
-    let (panel, format) = open_panel(&mut dialog, mtm);
-    // No New Folder, unlike the workbench's pickers (`createDirectory`): Chromium's select_file_dialog_bridge.mm turns it
-    // off for an upload folder and leaves NSOpenPanel's default, off, for a file open.
-    panel.setCanCreateDirectories(false);
-    let reader = panel.clone();
-    let start = prepare(&dialog, &panel, format, window, move |ok| done(ok.unwrap_or(false).then(|| reader.URLs())));
-    if let Some(start) = start {
-        start();
-    }
-}
-
-/// An NSOpenPanel set up for `dialog`, and the Format pop-up's target, if any.
-fn open_panel(dialog: &mut FileDialog, mtm: MainThreadMarker) -> (Retained<NSOpenPanel>, Option<Retained<FormatHandler>>) {
-    // "Ensure the path exists (if provided)".
-    if dialog.default_path.as_ref().is_some_and(|path| !path.exists()) {
-        dialog.default_path = None;
-    }
+fn open_panel(dialog: &FileDialog, mtm: MainThreadMarker) -> Retained<NSOpenPanel> {
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseFiles(dialog.files);
     panel.setCanChooseDirectories(dialog.folders);
     panel.setAllowsMultipleSelection(dialog.multiple);
-    panel.setCanCreateDirectories(true);
     panel.setTreatsFilePackagesAsDirectories(dialog.packages_as_directories);
-    let format = setup(&panel, dialog, mtm);
-    if format.is_some() {
-        panel.setAccessoryViewDisclosed(true);
-    }
-    (panel, format)
+    panel
+}
+
+/// Chromium's FileSelectHelper in Electron. WebKit supplies the owner outside a GPUI update, so the sheet can
+/// start now. Only workbench dialogs may fall back to a standalone panel.
+pub(crate) fn show_webview_open_panel(window: &NSWindow, dialog: FileDialog, done: impl FnOnce(Option<Retained<NSArray<NSURL>>>) + 'static) -> Option<Retained<NSOpenPanel>> {
+    let Some(lock) = FileDialogLock::acquire(Some(std::ptr::from_ref(window) as usize), &dialog) else {
+        done(None);
+        return None;
+    };
+    let panel = open_panel(&dialog, window.mtm());
+    // Chromium's select_file_dialog_bridge.mm leaves New Folder off for file and folder uploads.
+    panel.setCanCreateDirectories(false);
+    let reader = Weak::from_retained(&panel);
+    let handler = panel_handler(lock, None, move |ok| done(reader.load().filter(|_| ok).map(|panel| panel.URLs())));
+    panel.beginSheetModalForWindow_completionHandler(window, &handler);
+    Some(panel)
 }
 
 pub(super) fn show_save_dialog(dialog: FileDialog, cx: &App) -> oneshot::Receiver<Option<PathBuf>> {
@@ -77,39 +75,34 @@ fn show<T: 'static>(dialog: &FileDialog, panel: &NSSavePanel, format: Option<Ret
     let mtm = MainThreadMarker::new().expect("dialogs open on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     let ns_window = app.keyWindow().or_else(|| app.mainWindow());
-    let start = prepare(dialog, panel, format, ns_window, move |ok| {
-        let _ = sender.send(match ok {
-            Some(ok) => read(ok),
-            None => refused,
-        });
+    let Some(lock) = FileDialogLock::acquire(ns_window.as_ref().map(|window| Retained::as_ptr(window) as usize), dialog) else {
+        let _ = sender.send(refused);
+        return receiver;
+    };
+    let handler = panel_handler(lock, format, move |ok| {
+        let _ = sender.send(read(ok));
     });
+    let panel = panel.retain();
     // Begun after this update returns, as the message box sheets are.
-    if let Some(start) = start {
-        cx.foreground_executor().spawn(async move { start() }).detach();
-    }
+    cx.foreground_executor()
+        .spawn(async move {
+            match ns_window {
+                Some(ns_window) => panel.beginSheetModalForWindow_completionHandler(&ns_window, &handler),
+                None => panel.beginWithCompletionHandler(&handler),
+            }
+        })
+        .detach();
     receiver
 }
 
-/// `acquireFileDialogLock` for `ns_window`, and what begins the sheet on it (a panel of its own without a window).
-/// `done` gets whether the panel was confirmed once it ends, or `None` right away, with no sheet to begin, when the
-/// same dialog already shows for the window.
-fn prepare(dialog: &FileDialog, panel: &NSSavePanel, format: Option<Retained<FormatHandler>>, ns_window: Option<Retained<NSWindow>>, done: impl FnOnce(Option<bool>) + 'static) -> Option<impl FnOnce() + 'static> {
-    let Some(lock) = FileDialogLock::acquire(ns_window.as_ref().map(|window| Retained::as_ptr(window) as usize), dialog) else {
-        done(None);
-        return None;
-    };
-    let done = Cell::new(Some((done, crate::dialog::OpenDialog::new(), lock)));
-    let handler = RcBlock::new(move |response: NSModalResponse| {
-        // The Format pop-up's target lives as long as its sheet.
+/// Keep the Format picker target, the window lock and the open-dialog count until AppKit replies.
+fn panel_handler(lock: FileDialogLock, format: Option<Retained<FormatHandler>>, done: impl FnOnce(bool) + 'static) -> RcBlock<dyn Fn(NSModalResponse)> {
+    let reply = Cell::new(Some((done, crate::dialog::OpenDialog::new(), lock)));
+    RcBlock::new(move |response: NSModalResponse| {
         let _target = &format;
-        if let Some((done, _open, _lock)) = done.take() {
-            done(Some(response == NSModalResponseOK));
+        if let Some((done, _open, _lock)) = reply.take() {
+            done(response == NSModalResponseOK);
         }
-    });
-    let panel = panel.retain();
-    Some(move || match ns_window {
-        Some(ns_window) => panel.beginSheetModalForWindow_completionHandler(&ns_window, &handler),
-        None => panel.beginWithCompletionHandler(&handler),
     })
 }
 
@@ -178,7 +171,7 @@ fn add_format_picker(panel: &NSSavePanel, filters: &[(String, Vec<String>)], typ
     let view = NSView::initWithFrame(NSView::alloc(mtm), rect(0., 0., 200., 32.));
     let label = NSTextField::initWithFrame(NSTextField::alloc(mtm), rect(0., 0., 60., 22.));
     label.setEditable(false);
-    label.setStringValue(&NSString::from_str("Format:"));
+    label.setStringValue(&NSString::from_str(&crate::nls::localize_args("rscode/workbench/fileDialog#format", "Format:", &[])));
     label.setBordered(false);
     label.setBezeled(false);
     label.setDrawsBackground(false);
@@ -242,6 +235,23 @@ fn url_path(url: &NSURL) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sheet_replies_once_and_releases_the_window_lock() {
+        let dialog = FileDialog::default();
+        let lock = FileDialogLock::acquire(Some(1), &dialog).unwrap();
+        let replies = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let record = replies.clone();
+        let handler = panel_handler(lock, None, move |ok| record.borrow_mut().push(ok));
+        assert!(crate::dialog::has_open_dialogs());
+        assert!(FileDialogLock::acquire(Some(1), &dialog).is_none());
+
+        handler.call((objc2_app_kit::NSModalResponseCancel,));
+        handler.call((NSModalResponseOK,));
+        assert_eq!(*replies.borrow(), vec![false]);
+        assert!(!crate::dialog::has_open_dialogs());
+        assert!(FileDialogLock::acquire(Some(1), &dialog).is_some());
+    }
 
     #[test]
     fn filters_keep_the_last_extension_part_and_star_allows_all() {

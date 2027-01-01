@@ -5,7 +5,7 @@
 //! and a WKScriptMessageHandler stands in for the window `message` event that hands the host the MessagePort.
 //! A WKUIDelegate shows the open panel for an `<input type=file>`, which Chromium's FileSelectHelper shows in Electron.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -14,11 +14,12 @@ use std::sync::OnceLock;
 use block2::RcBlock;
 use gpui::{App, Bounds, FocusHandle, Focusable, NativeView, Pixels, Window};
 pub use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, Bool, Imp, NSObject, NSObjectProtocol, ProtocolObject, Sel};
+use objc2::rc::Weak;
+use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
-use objc2_app_kit::{NSView, NSWindow};
-use objc2_foundation::{NSArray, NSData, NSDictionary, NSError, NSHTTPURLResponse, NSObjectNSKeyValueCoding, NSOperationQueue, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLResponse, NSURLSession, NSURLSessionConfiguration};
-use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKFrameInfo, WKOpenPanelParameters, WKScriptMessage, WKScriptMessageHandler, WKUIDelegate, WKURLSchemeHandler, WKURLSchemeTask, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration};
+use objc2_app_kit::{NSOpenPanel, NSView, NSWindow};
+use objc2_foundation::{NSArray, NSData, NSDictionary, NSError, NSHTTPURLResponse, NSNumber, NSObjectNSKeyValueCoding, NSOperationQueue, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLResponse, NSURLSession, NSURLSessionConfiguration};
+use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKContentWorld, WKFrameInfo, WKNavigation, WKNavigationDelegate, WKOpenPanelParameters, WKScriptMessage, WKScriptMessageHandler, WKUIDelegate, WKURLSchemeHandler, WKURLSchemeTask, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::{BRIDGE_SCRIPT, HOST_SCHEME, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, Resources, Response, Webview, is_host_page};
@@ -39,8 +40,8 @@ pub(super) struct Native {
     /// The window the element shows in. An element only resolves in the window that made it, so the element is
     /// remade (`Native::reattach`) when the webview's editor body is drawn in another.
     window: Option<gpui::AnyWindowHandle>,
-    /// The view's UI delegate, which it does not retain (`uiDelegate` is weak).
-    _ui: Retained<UIDelegate>,
+    /// WebKit's UI and navigation delegate properties are weak.
+    ui: Retained<UIDelegate>,
 }
 
 /// WebKit needs AppKit's main thread, which unit tests do not run on.
@@ -50,27 +51,27 @@ pub fn supported() -> bool {
 
 impl Native {
     pub(super) fn new(window: &Window, resources: Rc<Resources>, url: String) -> Self {
-        let (view, _ui) = web_view(resources, url);
+        let (view, ui) = web_view(window, resources, url);
         view.setHidden(true);
         gpui_view(window).addSubview(&view);
-        Native { view, element: None, window: None, _ui }
+        Native { view, element: None, window: None, ui }
     }
 
     /// A webview GPUI draws as an element of the window's content, where elements painted after it cover it and the
     /// cursor is the page's while the pointer is over it. A child view of GPUI's view, as `new` makes, shows GPUI's
     /// arrow there: GPUI's cursor rect covers the whole window.
     pub(super) fn element(window: &mut Window, cx: &mut App, resources: Rc<Resources>, url: String) -> Self {
-        let (view, _ui) = web_view(resources, url);
+        let (view, ui) = web_view(window, resources, url);
         let handle = Window::window_handle(window);
         // SAFETY: `view` is a live WKWebView, an NSView, made above and in no view hierarchy. GPUI retains it until the
         // last clone of the element drops; this file leaves its frame, hidden state and superview to GPUI then (`hide`,
         // `release_keyboard`, `Drop`).
         match unsafe { NativeView::new(NonNull::from(&*view).cast(), window, cx) } {
-            Ok(element) => Native { view, element: Some(element), window: Some(handle), _ui },
+            Ok(element) => Native { view, element: Some(element), window: Some(handle), ui },
             Err(_) => {
                 view.setHidden(true);
                 gpui_view(window).addSubview(&view);
-                Native { view, element: None, window: None, _ui }
+                Native { view, element: None, window: None, ui }
             }
         }
     }
@@ -88,6 +89,7 @@ impl Native {
         if self.window.is_none() || (self.window == Some(handle) && self.element.is_some()) {
             return true;
         }
+        self.ui.detach();
         // An old frame can still hold an element clone. Keep the window recorded until GPUI detaches
         // the view so hide, release_keyboard and Drop leave it alone while another frame owns it.
         self.element = None;
@@ -96,6 +98,7 @@ impl Native {
             window.request_animation_frame();
             return false;
         }
+        self.ui.attach(window);
         // SAFETY: self retains this WKWebView (an NSView) and it has no superview, checked above on
         // the main thread. GPUI controls its frame, visibility and superview until the last clone drops.
         match unsafe { NativeView::new(NonNull::from(&*self.view).cast(), window, cx) } {
@@ -123,6 +126,7 @@ impl Native {
     }
 
     pub(super) fn hide(&self) {
+        self.ui.ivars().panels.cancel();
         // GPUI hides an element's view in a frame that does not paint it.
         if self.window.is_some() || self.view.isHidden() {
             return;
@@ -213,7 +217,7 @@ impl Native {
 
 /// A WKWebView loading `url`, with the scheme and message handlers that answer it, and its UI delegate, which the
 /// caller keeps alive as long as the view.
-fn web_view(resources: Rc<Resources>, url: String) -> (View, Retained<UIDelegate>) {
+fn web_view(window: &Window, resources: Rc<Resources>, url: String) -> (View, Retained<UIDelegate>) {
     let mtm = MainThreadMarker::new().expect("webviews live on the main thread");
     allow_https_scheme_handler();
     // SAFETY: `mtm` proves the main thread, where WebKit objects are made.
@@ -238,8 +242,8 @@ fn web_view(resources: Rc<Resources>, url: String) -> (View, Retained<UIDelegate
     unsafe { configuration.preferences().setElementFullscreenEnabled(true) };
     // SAFETY: a getter on the configuration made above, on the main thread.
     let content = unsafe { configuration.userContentController() };
-    let origin = url::Url::parse(&url).expect("host page URL");
-    let bridge = MessageHandler::new(mtm, resources, origin);
+    let origin = Rc::new(url::Url::parse(&url).expect("host page URL"));
+    let bridge = MessageHandler::new(mtm, resources, origin.clone());
     // SAFETY: main thread; the controller retains `bridge` and the script, and MESSAGE_HANDLER is added once per configuration.
     unsafe {
         content.addScriptMessageHandler_name(ProtocolObject::from_ref(&*bridge), &NSString::from_str(MESSAGE_HANDLER));
@@ -258,9 +262,14 @@ fn web_view(resources: Rc<Resources>, url: String) -> (View, Retained<UIDelegate
         view.setValue_forKey(Some(no), &NSString::from_str("drawsBackground"));
     }
     set_inspectable(&view);
-    let ui = UIDelegate::new(mtm);
-    // SAFETY: main thread; the view holds the delegate weakly, and `Native` keeps it alive as long as the view.
-    unsafe { view.setUIDelegate(Some(ProtocolObject::from_ref(&*ui))) };
+    let ui = UIDelegate::new(&view, window, origin);
+    // SAFETY: main thread. Native owns both weak delegates. This controller has no other handler of this name
+    // in the isolated client world, and Drop removes the controller's strong reference.
+    unsafe {
+        view.setUIDelegate(Some(ProtocolObject::from_ref(&*ui)));
+        view.setNavigationDelegate(Some(ProtocolObject::from_ref(&*ui)));
+        content.addScriptMessageHandler_contentWorld_name(ProtocolObject::from_ref(&*ui), &WKContentWorld::defaultClientWorld(mtm), &NSString::from_str(PANEL_CLOSED));
+    }
 
     let url = objc2_foundation::NSURL::URLWithString(&NSString::from_str(&url)).expect("host page URL");
     let request = objc2_foundation::NSURLRequest::requestWithURL(&url);
@@ -296,10 +305,16 @@ fn set_inspectable(view: &NSObject) {
 
 impl Drop for Native {
     fn drop(&mut self) {
-        // SAFETY: the view is alive in its own drop, on the main thread.
-        let content = unsafe { self.view.configuration().userContentController() };
-        // SAFETY: removing a handler name is valid whether or not it is still registered.
-        unsafe { content.removeScriptMessageHandlerForName(&NSString::from_str(MESSAGE_HANDLER)) };
+        self.ui.detach();
+        // SAFETY: the view is alive on the main thread. Both delegates are weak and each handler is removed
+        // from the world where web_view registered it, even if a GPUI element still retains the view.
+        unsafe {
+            self.view.setUIDelegate(None);
+            self.view.setNavigationDelegate(None);
+            let content = self.view.configuration().userContentController();
+            content.removeScriptMessageHandlerForName(&NSString::from_str(MESSAGE_HANDLER));
+            content.removeScriptMessageHandlerForName_contentWorld(&NSString::from_str(PANEL_CLOSED), &WKContentWorld::defaultClientWorld(self.view.mtm()));
+        }
         // GPUI detaches an element's view as the element drops, after this.
         if self.window.is_none() {
             self.release_keyboard();
@@ -327,6 +342,7 @@ pub fn place(view: &NSView, window: &Window, bounds: Bounds<Pixels>, _cx: &mut A
 /// layer, so a clip view holds it: it shows the webview inside the notebook list only, and presses reach the
 /// webview over its outputs and markdown previews only, GPUI's cells everywhere else.
 pub struct ClipState {
+    panels: Rc<OpenPanels>,
     hit_rects: RefCell<Vec<NSRect>>,
     /// A GPUI widget over the clip (the notebook find widget): neither drawn over nor pressed, with the clip's size.
     hole: std::cell::Cell<Option<(NSRect, NSSize)>>,
@@ -362,17 +378,20 @@ define_class!(
 
 impl ClipView {
     pub fn hide(&self) {
+        self.ivars().panels.cancel();
         self.setHidden(true);
     }
 
     pub fn remove(&self) {
+        self.ivars().panels.cancel();
         self.removeFromSuperview();
     }
 
     /// A hidden clip view over `window` holding `webview`.
     pub fn new(window: &Window, webview: &Webview) -> Retained<Self> {
         let mtm = MainThreadMarker::new().expect("webviews live on the main thread");
-        let this = Self::alloc(mtm).set_ivars(ClipState { hit_rects: RefCell::default(), hole: std::cell::Cell::new(None) });
+        let panels = webview.native.ui.ivars().panels.clone();
+        let this = Self::alloc(mtm).set_ivars(ClipState { panels, hit_rects: RefCell::default(), hole: Cell::new(None) });
         // SAFETY: initWithFrame: is NSView's designated initializer, on the object allocated above with its ivars set.
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         this.setClipsToBounds(true);
@@ -493,10 +512,55 @@ define_class!(
     }
 );
 
+struct MessageState {
+    resources: Rc<Resources>,
+    origin: Rc<url::Url>,
+}
+
+impl MessageHandler {
+    fn new(mtm: MainThreadMarker, resources: Rc<Resources>, origin: Rc<url::Url>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(MessageState { resources, origin });
+        // SAFETY: `init` of NSObject on the object allocated above, whose ivars are set.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// A WKFrameInfo is a snapshot. Even the URL can be identical after pre/index.html replaces the extension
+/// iframe. Mark the initiating document in WebKit's isolated client world, where page scripts cannot copy the
+/// mark. A detached frame fails evaluation. Only a generation number, never a filename, crosses this boundary.
+const PANEL_CLOSED: &str = "rscodeFileInputClosed";
+const CHECK_PANEL_DOCUMENT: &str = r#"(generation, opening, closed) => {
+    const frame = window.frameElement;
+    const root = document.documentElement;
+    if (!root || !frame || parent !== top || top.document.getElementById('active-frame') !== frame ||
+        top.document.getElementById('pending-frame') || !frame.getClientRects().length ||
+        top.getComputedStyle(frame).visibility !== 'visible' || document.hidden) return false;
+    if (opening) {
+        if (!root.fileInputGeneration) {
+            addEventListener('pagehide', () => {
+                webkit.messageHandlers[closed].postMessage(root.fileInputGeneration);
+                delete root.fileInputGeneration;
+            }, { once: true });
+        }
+        root.fileInputGeneration = generation;
+    }
+    return root.fileInputGeneration === generation;
+}"#;
+
+type PanelUrls = Retained<NSArray<NSURL>>;
+
+struct UIState {
+    view: Weak<WKWebView>,
+    window: RefCell<Option<Weak<NSWindow>>>,
+    origin: Rc<url::Url>,
+    panels: Rc<OpenPanels>,
+}
+
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "CodeGpuiWebviewUIDelegate"]
+    #[ivars = UIState]
     struct UIDelegate;
 
     // SAFETY: the superclass is NSObject, which implements NSObjectProtocol.
@@ -508,12 +572,55 @@ define_class!(
         /// on macOS acts as if the user cancelled (WKUIDelegate.h), so the input did nothing (rscode#1446). The input's
         /// `accept` types are not in WKOpenPanelParameters' public API, so every file may be picked, as in Safari.
         #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
-        fn run_open_panel(&self, web_view: &WKWebView, parameters: &WKOpenPanelParameters, _frame: &WKFrameInfo, completion_handler: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>) {
+        fn run_open_panel(&self, web_view: &WKWebView, parameters: &WKOpenPanelParameters, frame: &WKFrameInfo, completion_handler: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>) {
+            if !self.owner(frame).is_some_and(|(view, _)| std::ptr::eq(&*view, web_view)) {
+                return answer_open_panel(completion_handler, None);
+            }
+            let Some(generation) = self.ivars().panels.begin(completion_handler) else { return };
             // SAFETY: WebKit passes valid parameters on the main thread; both getters return a BOOL.
             let (folders, multiple) = unsafe { (parameters.allowsDirectories(), parameters.allowsMultipleSelection()) };
-            // WebKit expects the handler called once, maybe after this method returns: the copy lives until then.
-            let completion = completion_handler.copy();
-            crate::file_dialog::show_webview_open_panel(web_view.window(), open_panel_dialog(folders, multiple), move |urls| answer_open_panel(&completion, urls));
+            let source = frame.retain();
+            self.check_document(frame, generation, true, move |ui, window| {
+                let panels = &ui.ivars().panels;
+                let delegate = Weak::new(ui);
+                let reply = panels.sheet_reply(generation, move |urls| {
+                    let Some(ui) = delegate.load() else { return };
+                    ui.check_document(&source, generation, false, move |ui, _| ui.ivars().panels.finish(generation, urls));
+                });
+                let sheet = crate::file_dialog::show_webview_open_panel(&window, open_panel_dialog(folders, multiple), reply);
+                panels.set_sheet(generation, sheet);
+            });
+        }
+    }
+
+    // SAFETY: these methods have the selectors and signatures declared by WKNavigationDelegate.
+    unsafe impl WKNavigationDelegate for UIDelegate {
+        #[unsafe(method(webView:didStartProvisionalNavigation:))]
+        fn navigating(&self, _view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            self.ivars().panels.cancel();
+        }
+
+        #[unsafe(method(webView:didCommitNavigation:))]
+        fn navigated(&self, _view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            // The outgoing page could have opened a panel during the provisional navigation.
+            self.ivars().panels.cancel();
+        }
+
+        #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+        fn terminated(&self, _view: &WKWebView) {
+            self.ivars().panels.cancel();
+        }
+    }
+
+    // SAFETY: the selector and signature are WKScriptMessageHandler's. Only the client world has this handler.
+    unsafe impl WKScriptMessageHandler for UIDelegate {
+        #[unsafe(method(userContentController:didReceiveScriptMessage:))]
+        fn document_hidden(&self, _controller: &WKUserContentController, message: &WKScriptMessage) {
+            // SAFETY: WebKit passes a live message on the main thread. Check the type before reading its body.
+            let Ok(body) = (unsafe { message.body() }).downcast::<NSString>() else { return };
+            if let Ok(generation) = body.to_string().parse() {
+                self.ivars().panels.cancel_if_current(generation);
+            }
         }
     }
 );
@@ -525,28 +632,159 @@ fn open_panel_dialog(folders: bool, multiple: bool) -> crate::file_dialog::FileD
 }
 
 /// Hands WebKit the picked URLs, or nil for a cancel; `urls` outlives the call.
-fn answer_open_panel(completion: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>, urls: Option<Retained<NSArray<NSURL>>>) {
+fn answer_open_panel(completion: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>, urls: Option<PanelUrls>) {
     let pointer = urls.as_ref().map_or(std::ptr::null_mut(), |urls| Retained::as_ptr(urls).cast_mut());
     completion.call((pointer,));
 }
 
 impl UIDelegate {
-    fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        // SAFETY: `init` of NSObject on an object of this class, which has no ivars.
-        unsafe { msg_send![Self::alloc(mtm), init] }
+    fn new(view: &WKWebView, window: &Window, origin: Rc<url::Url>) -> Retained<Self> {
+        let this = Self::alloc(view.mtm()).set_ivars(UIState { view: Weak::new(view), window: RefCell::default(), origin, panels: Rc::default() });
+        // SAFETY: NSObject's init on the allocated delegate with its ivars set.
+        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        this.attach(window);
+        this
+    }
+
+    fn attach(&self, window: &Window) {
+        self.ivars().window.replace(crate::dialog::app_kit_window(window).map(Weak::from));
+    }
+
+    fn detach(&self) {
+        self.ivars().window.take();
+        self.ivars().panels.cancel();
+    }
+
+    fn owner(&self, frame: &WKFrameInfo) -> Option<(View, Retained<NSWindow>)> {
+        let state = self.ivars();
+        let view = state.view.load()?;
+        let window = state.window.borrow().as_ref()?.load()?;
+        if !std::ptr::eq(&*view.window()?, &*window) || view.isHiddenOrHasHiddenAncestor() || !window.isVisible() || window.isMiniaturized() {
+            return None;
+        }
+        // SAFETY: the initiating frame and view are retained on WebKit's main thread. Both URLs and the
+        // frame's weak owning view may be absent, in which case the request has no owner.
+        let (sender, page, request) = unsafe { (frame.webView()?, view.URL()?, frame.request().URL()?) };
+        let local = |url: &NSURL| url.absoluteString().is_some_and(|url| is_host_page(&state.origin, &url.to_string()));
+        (std::ptr::eq(&*sender, &*view) && local(&page) && local(&request)).then_some((view, window))
+    }
+
+    /// Validate before showing the sheet and again before handing a selection to WebKit. Neither callback
+    /// keeps the delegate, window or view alive, and every asynchronous step checks the same generation.
+    fn check_document(&self, frame: &WKFrameInfo, generation: u64, opening: bool, valid: impl FnOnce(&Self, Retained<NSWindow>) + 'static) {
+        let Some((view, _)) = self.owner(frame) else { return self.ivars().panels.cancel_if_current(generation) };
+        let script = NSString::from_str(&format!("({CHECK_PANEL_DOCUMENT})('{generation}', {opening}, '{PANEL_CLOSED}')"));
+        let delegate = Weak::new(self);
+        let source = frame.retain();
+        let owner = move || {
+            let ui = delegate.load()?;
+            let (_, window) = ui.owner(&source)?;
+            Some((ui, window))
+        };
+        let checked = self.ivars().panels.document_reply(generation, owner, move |(ui, window)| valid(&ui, window));
+        // SAFETY: the frame belongs to this view, checked above. WebKit copies the block, runs it on the main
+        // thread and reports an error if the frame has gone away before evaluation.
+        unsafe { view.evaluateJavaScript_inFrame_inContentWorld_completionHandler(&script, Some(frame), &WKContentWorld::defaultClientWorld(self.mtm()), Some(&checked)) };
     }
 }
 
-struct MessageState {
-    resources: Rc<Resources>,
-    origin: url::Url,
+#[derive(Default)]
+struct OpenPanels {
+    generation: Cell<u64>,
+    pending: RefCell<Option<OpenPanel>>,
 }
 
-impl MessageHandler {
-    fn new(mtm: MainThreadMarker, resources: Rc<Resources>, origin: url::Url) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(MessageState { resources, origin });
-        // SAFETY: `init` of NSObject on the object allocated above, whose ivars are set.
-        unsafe { msg_send![super(this), init] }
+struct OpenPanel {
+    generation: u64,
+    completion: RcBlock<dyn Fn(*mut NSArray<NSURL>)>,
+    sheet: Option<Retained<NSOpenPanel>>,
+}
+
+impl OpenPanels {
+    fn begin(&self, completion: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>) -> Option<u64> {
+        if self.pending.borrow().is_some() {
+            answer_open_panel(completion, None);
+            return None;
+        }
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        self.pending.replace(Some(OpenPanel { generation, completion: completion.copy(), sheet: None }));
+        Some(generation)
+    }
+
+    fn current(&self, generation: u64) -> bool {
+        self.pending.borrow().as_ref().is_some_and(|panel| panel.generation == generation)
+    }
+
+    fn cancel_if_current(&self, generation: u64) {
+        if self.current(generation) {
+            self.cancel();
+        }
+    }
+
+    fn set_sheet(&self, generation: u64, sheet: Option<Retained<NSOpenPanel>>) {
+        if let Some(panel) = self.pending.borrow_mut().as_mut().filter(|panel| panel.generation == generation) {
+            panel.sheet = sheet;
+            return;
+        }
+        // Showing a sheet can synchronously hide or detach its owner before AppKit returns the panel.
+        if let Some(sheet) = sheet {
+            cancel_sheet(&sheet);
+        }
+    }
+
+    fn document_reply<T: 'static>(self: &Rc<Self>, generation: u64, owner: impl FnOnce() -> Option<T> + 'static, valid: impl FnOnce(T) + 'static) -> RcBlock<dyn Fn(*mut AnyObject, *mut NSError)> {
+        let panels = Rc::downgrade(self);
+        let check = Cell::new(Some((owner, valid)));
+        RcBlock::new(move |result: *mut AnyObject, error: *mut NSError| {
+            let Some((owner, valid)) = check.take() else { return };
+            let Some(panels) = panels.upgrade().filter(|panels| panels.current(generation)) else { return };
+            // SAFETY: WebKit owns the nullable result for this call. Accept only the script's true NSNumber.
+            let same = error.is_null() && unsafe { result.as_ref() }.and_then(|value| value.downcast_ref::<NSNumber>()).is_some_and(NSNumber::boolValue);
+            match same.then(owner).flatten() {
+                Some(owner) => valid(owner),
+                None => panels.cancel_if_current(generation),
+            }
+        })
+    }
+
+    /// The callback handed to AppKit. Its sheet may return after cancellation and even after another request.
+    fn sheet_reply<F: FnOnce(PanelUrls) + 'static>(self: &Rc<Self>, generation: u64, recheck: F) -> impl FnOnce(Option<PanelUrls>) + use<F> {
+        let panels = Rc::downgrade(self);
+        move |urls| {
+            let Some(panels) = panels.upgrade().filter(|panels| panels.current(generation)) else { return };
+            panels.set_sheet(generation, None);
+            match urls {
+                Some(urls) => recheck(urls),
+                None => panels.cancel_if_current(generation),
+            }
+        }
+    }
+
+    fn finish(&self, generation: u64, urls: PanelUrls) {
+        if self.current(generation) && let Some(panel) = self.pending.take() {
+            answer_open_panel(&panel.completion, Some(urls));
+        }
+    }
+
+    fn cancel(&self) {
+        // Take first: either AppKit or WebKit can call back synchronously.
+        let Some(panel) = self.pending.take() else { return };
+        if let Some(sheet) = panel.sheet {
+            cancel_sheet(&sheet);
+        }
+        answer_open_panel(&panel.completion, None);
+    }
+}
+
+fn cancel_sheet(sheet: &NSOpenPanel) {
+    // SAFETY: the caller holds the request's NSOpenPanel on the main thread. cancel: accepts nil.
+    unsafe { sheet.cancel(None) };
+}
+
+impl Drop for OpenPanels {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -691,10 +929,10 @@ mod tests {
     use block2::RcBlock;
     use objc2::runtime::NSObject;
     use objc2::{ClassType, sel};
-    use objc2_foundation::{NSArray, NSOperatingSystemVersion, NSProcessInfo, NSString, NSURL};
+    use objc2_foundation::{NSArray, NSNumber, NSOperatingSystemVersion, NSProcessInfo, NSString, NSURL};
     use objc2_web_kit::WKWebView;
 
-    use super::{UIDelegate, answer_open_panel, open_panel_dialog, set_inspectable};
+    use super::{OpenPanels, Retained, UIDelegate, answer_open_panel, open_panel_dialog, set_inspectable};
 
     /// WKWebView on macOS 13.0 to 13.2 has no `setInspectable:`, as a plain NSObject has none: the message would raise
     /// and abort the test (rscode#351, rscode#353).
@@ -714,10 +952,12 @@ mod tests {
     /// select_file_dialog_mac does; `multiple` passes through.
     #[test]
     fn a_directory_input_picks_folders_only() {
-        let folder = open_panel_dialog(true, false);
-        assert_eq!((folder.files, folder.folders, folder.multiple), (false, true, false));
-        let files = open_panel_dialog(false, true);
-        assert_eq!((files.files, files.folders, files.multiple), (true, false, true));
+        for multiple in [false, true] {
+            let folder = open_panel_dialog(true, multiple);
+            assert_eq!((folder.files, folder.folders, folder.multiple), (false, true, multiple));
+            let files = open_panel_dialog(false, multiple);
+            assert_eq!((files.files, files.folders, files.multiple), (true, false, multiple));
+        }
     }
 
     /// Without `runOpenPanelWithParameters` WebKit on macOS acts as if the user cancelled, so a file input does
@@ -727,22 +967,120 @@ mod tests {
         assert!(UIDelegate::class().instance_method(sel!(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:)).is_some());
     }
 
+    fn picked_files() -> Retained<NSArray<NSURL>> {
+        let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str("/picked.txt"), false);
+        NSArray::from_retained_slice(&[url])
+    }
+
+    type Answers = Rc<RefCell<Vec<Option<Vec<String>>>>>;
+
+    fn record_answers(answers: &Answers) -> RcBlock<dyn Fn(*mut NSArray<NSURL>)> {
+        let record = answers.clone();
+        RcBlock::new(move |urls: *mut NSArray<NSURL>| {
+            // SAFETY: answer_open_panel passes null or an NSArray it keeps alive for the call.
+            let urls = unsafe { urls.as_ref() };
+            record.borrow_mut().push(urls.map(|urls| urls.iter().filter_map(|url| url.path()).map(|path| path.to_string()).collect()));
+        })
+    }
+
     /// The picked file reaches WebKit's completion handler, and a cancel completes it with nil.
     #[test]
     fn picked_files_reach_the_page_and_a_cancel_hands_back_nil() {
-        let path = std::env::temp_dir().join(format!("rscode-open-panel-{}.txt", std::process::id()));
-        std::fs::write(&path, "picked").unwrap();
-        let answers: Rc<RefCell<Vec<Option<Vec<String>>>>> = Rc::default();
-        let record = answers.clone();
-        let completion = RcBlock::new(move |urls: *mut NSArray<NSURL>| {
-            // SAFETY: `answer_open_panel` passes null or an NSArray it keeps alive for the call.
-            let urls = unsafe { urls.as_ref() };
-            record.borrow_mut().push(urls.map(|urls| urls.iter().filter_map(|url| url.path()).map(|path| path.to_string()).collect()));
-        });
-        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-        answer_open_panel(&completion, Some(NSArray::from_retained_slice(&[url])));
+        let answers = Rc::default();
+        let completion = record_answers(&answers);
+        answer_open_panel(&completion, Some(picked_files()));
         answer_open_panel(&completion, None);
-        std::fs::remove_file(&path).unwrap();
-        assert_eq!(*answers.borrow(), vec![Some(vec![path.to_string_lossy().into_owned()]), None]);
+        assert_eq!(*answers.borrow(), vec![Some(vec!["/picked.txt".to_owned()]), None]);
+    }
+
+    /// Drive the same delayed callback given to show_webview_open_panel, with a real copied WebKit block.
+    #[test]
+    fn hiding_a_view_cancels_before_the_sheet_replies() {
+        let panels = Rc::<OpenPanels>::default();
+        let answers = Rc::default();
+        let id = panels.begin(&record_answers(&answers)).unwrap();
+        let reply = panels.sheet_reply(id, |_| panic!("a hidden view must not receive the selection"));
+        panels.cancel();
+        assert_eq!(*answers.borrow(), vec![None]);
+        reply(Some(picked_files()));
+        panels.cancel();
+        assert_eq!(*answers.borrow(), vec![None]);
+    }
+
+    #[test]
+    fn replacing_the_document_isolates_the_next_file_input_from_late_replies() {
+        let panels = Rc::<OpenPanels>::default();
+        let old = Rc::default();
+        let first = panels.begin(&record_answers(&old)).unwrap();
+        let late = panels.sheet_reply(first, |_| panic!("the old frame has gone"));
+        panels.cancel_if_current(first);
+        assert_eq!(*old.borrow(), vec![None]);
+
+        let new = Rc::default();
+        let second = panels.begin(&record_answers(&new)).unwrap();
+        let owner = panels.clone();
+        let reply = panels.sheet_reply(second, move |urls| owner.finish(second, urls));
+        panels.cancel_if_current(first);
+        late(Some(picked_files()));
+        assert!(new.borrow().is_empty());
+        reply(Some(picked_files()));
+        assert_eq!(*new.borrow(), vec![Some(vec!["/picked.txt".to_owned()])]);
+        assert_eq!(*old.borrow(), vec![None]);
+    }
+
+    #[test]
+    fn cancelling_a_sheet_or_dropping_its_owner_answers_nil_once() {
+        let answers = Rc::default();
+        let panels = Rc::<OpenPanels>::default();
+        let id = panels.begin(&record_answers(&answers)).unwrap();
+        let reply = panels.sheet_reply(id, |_| panic!("no selection to recheck"));
+        reply(None);
+        assert_eq!(*answers.borrow(), vec![None]);
+        panels.finish(id, picked_files());
+        let next = panels.begin(&record_answers(&answers)).unwrap();
+        let late = panels.sheet_reply(next, |_| panic!("the view has dropped"));
+        drop(panels);
+        late(Some(picked_files()));
+        assert_eq!(*answers.borrow(), vec![None, None]);
+    }
+
+    #[test]
+    fn moving_windows_while_the_document_check_is_pending_discards_the_picks() {
+        let panels = Rc::<OpenPanels>::default();
+        let answers = Rc::default();
+        let id = panels.begin(&record_answers(&answers)).unwrap();
+        let pending = Rc::new(RefCell::new(None));
+        let check = pending.clone();
+        let owner = panels.clone();
+        let reply = panels.sheet_reply(id, move |urls| {
+            let current = owner.clone();
+            *check.borrow_mut() = Some(owner.document_reply(id, || Some(()), move |()| current.finish(id, urls)));
+        });
+        reply(Some(picked_files()));
+        assert!(answers.borrow().is_empty());
+        panels.cancel();
+        let same = NSNumber::new_bool(true);
+        pending.take().unwrap().call((Retained::as_ptr(&same).cast_mut().cast(), std::ptr::null_mut()));
+        assert_eq!(*answers.borrow(), vec![None]);
+    }
+
+    #[test]
+    fn only_a_current_document_with_a_live_owner_gets_the_selection() {
+        for (same_document, attached) in [(false, true), (true, false), (true, true)] {
+            let panels = Rc::<OpenPanels>::default();
+            let answers = Rc::default();
+            let id = panels.begin(&record_answers(&answers)).unwrap();
+            let duplicate = Rc::default();
+            assert!(panels.begin(&record_answers(&duplicate)).is_none());
+            assert_eq!(*duplicate.borrow(), vec![None]);
+
+            let owner = panels.clone();
+            let reply = panels.document_reply(id, move || attached.then_some(()), move |()| owner.finish(id, picked_files()));
+            let same = NSNumber::new_bool(same_document);
+            let args = (Retained::as_ptr(&same).cast_mut().cast(), std::ptr::null_mut());
+            reply.call(args);
+            reply.call(args);
+            assert_eq!(*answers.borrow(), vec![(same_document && attached).then(|| vec!["/picked.txt".to_owned()])]);
+        }
     }
 }
