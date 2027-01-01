@@ -12,23 +12,156 @@ use futures::channel::mpsc::{UnboundedSender, unbounded};
 use serde_json::json;
 
 use super::{WorkbenchMainThread, WorkbenchOutbox, normalize_document_uri};
+use crate::host_sync::HostSync;
 
-/// uriIdentityService.ts `asCanonicalUri`: the Bookmarks extension opens `<folder>//<file>`, and `openTextDocument`
-/// rejects when the answer is not the URI the extension host knows the document by (rscode#2090).
-#[test]
-fn a_document_uri_is_normalized_before_it_opens() {
-    let normalized = |path: &str| {
-        let mut uri = json!({ "$mid": 1, "scheme": "file", "path": path, "external": format!("file://{path}"), "query": "q" });
-        normalize_document_uri(&mut uri);
-        uri
-    };
-    for path in ["/ws//a b.txt", "/ws/./a b.txt", "/ws/x/../a b.txt", "//ws/a b.txt"] {
-        assert_eq!(normalized(path), json!({ "$mid": 1, "scheme": "file", "path": "/ws/a b.txt", "query": "q" }));
+fn main_thread(waker: Waker, requests: UnboundedSender<super::HostRequest>, outbox: Arc<Mutex<WorkbenchOutbox>>) -> WorkbenchMainThread {
+    let extensions = WindowExtensions { builtins: Vec::new(), user: UserExtensions::new(std::env::temp_dir(), "1.151.0"), running: Vec::new(), proposed_api: ProposedApi::unbuilt() };
+    WorkbenchMainThread { requests, outbox, content_providers: Default::default(), extensions, waker, installer: None }
+}
+
+fn next_request(peer: &mut SilentPeer, reader: &mut FrameReader, expected: &str) -> (u32, Vec<Arg>) {
+    let mut chunk = [0; 1024];
+    loop {
+        if let Some(frame) = reader.next_frame().unwrap() {
+            if frame.kind == FrameType::Regular && let Message::Request { req, method, args, .. } = rpc::decode(&frame.data).unwrap() {
+                assert_eq!(method, expected);
+                return (req, args);
+            }
+            continue;
+        }
+        let read = peer.read(&mut chunk).expect("the session sends a request");
+        assert!(read > 0, "the session ended before {expected}");
+        reader.push(&chunk[..read]);
     }
-    let mut provided = json!({ "$mid": 1, "scheme": "memfs", "path": "/x:" });
-    normalize_document_uri(&mut provided);
-    assert_eq!(provided["path"], "/x:", "a drive is a folder name for another scheme");
-    assert_eq!(normalized("/ws/a.txt")["external"], "file:///ws/a.txt", "a normal path keeps its URI as it is");
+}
+
+fn send_message(peer: &mut SilentPeer, id: u32, message: Message) {
+    let mut bytes = Vec::new();
+    encode_frame(&Frame { kind: FrameType::Regular, id, ack: 0, data: rpc::encode(&message) }, &mut bytes);
+    peer.write_all(&bytes).unwrap();
+}
+
+/// An eager extension waits for a job before `$startExtensionHost` can answer. Only the installer wakes the session
+/// after the flush that serves `$onWillActivateExtension` queues the job.
+#[test]
+fn an_extension_job_finishes_while_the_session_waits_for_startup() {
+    use exthost::session::CallResult;
+
+    let inbox = Inbox::default();
+    let (sender, messages) = std::sync::mpsc::channel();
+    let handler = main_thread(inbox.waker(), unbounded().0, WorkbenchOutbox::new(messages, unbounded().0));
+    let (host, mut peer) = ExtensionHost::silent(inbox);
+    let mut session = Session::new(host);
+    session.main_thread = Some(Box::new(handler));
+    let startup = std::thread::spawn(move || {
+        session.request("ExtHostExtensionService", "$startExtensionHost", Vec::new(), Some(Duration::from_secs(5)))
+    });
+
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (start, _) = next_request(&mut peer, &mut FrameReader::default(), "$startExtensionHost");
+    let receipt = HostSync::new(sender).run_extensions(Job::Delta(Vec::new(), Vec::new()));
+    send_message(&mut peer, 1, Message::Request {
+        req: 7, rpc_id: proxy_id("MainThreadExtensionService"), method: "$onWillActivateExtension".into(),
+        args: vec![Arg::Json(json!({ "value": "example.eager" }))], cancellable: false,
+    });
+    let running = futures::executor::block_on(receipt).expect("the job finishes before startup").unwrap();
+    assert!(running.is_empty());
+    send_message(&mut peer, 2, Message::ReplyOk { req: start, value: Reply::Empty });
+    assert!(matches!(startup.join().unwrap().unwrap(), CallResult::Ok(Reply::Empty)));
+}
+
+/// A nested delta may consume the peer close. The startup request must see the same close
+/// immediately, even though its own receive channel still has a live installer.
+#[test]
+fn a_disconnect_during_a_delta_ends_the_startup_wait() {
+    let inbox = Inbox::default();
+    let (sender, messages) = std::sync::mpsc::channel();
+    let handler = main_thread(inbox.waker(), unbounded().0, WorkbenchOutbox::new(messages, unbounded().0));
+    let (host, mut peer) = ExtensionHost::silent(inbox);
+    let mut session = Session::new(host);
+    session.main_thread = Some(Box::new(handler));
+    let extension = exthost::scan::ScannedExtension {
+        id: "example.test".into(), location: std::env::temp_dir(), description: json!({ "identifier": { "value": "example.test" } }).into(),
+    };
+    let receipt = HostSync::new(sender).run_extensions(Job::Delta(vec![extension], Vec::new()));
+    session.flush_main_thread();
+    let startup = std::thread::spawn(move || {
+        session.request("ExtHostExtensionService", "$startExtensionHost", Vec::new(), Some(Duration::from_secs(5)))
+    });
+    let mut reader = FrameReader::default();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    next_request(&mut peer, &mut reader, "$startExtensionHost");
+    next_request(&mut peer, &mut reader, "$deltaExtensions");
+    drop(peer);
+    let error = startup.join().unwrap().expect_err("the host disconnected");
+    assert!(error.to_string().contains("extension host exited"), "{error}");
+    assert!(futures::executor::block_on(receipt).unwrap().is_err());
+}
+
+/// abstractExtensionService.ts `_handleDeltaExtensions` finishes each delta before starting the next. A workbench
+/// message queued during the first host call must still go out when that call takes its wake.
+#[test]
+fn extension_jobs_apply_in_order_and_flush_messages_queued_during_a_delta() {
+    check_queued_deltas(false);
+}
+
+/// An activation announced before the first delta answers rules out removal by the next delta.
+#[test]
+fn activation_during_the_first_delta_prevents_a_queued_uninstall() {
+    check_queued_deltas(true);
+}
+
+fn check_queued_deltas(activate: bool) {
+    let inbox = Inbox::default();
+    let (sender, messages) = std::sync::mpsc::channel();
+    let jobs = HostSync::new(sender.clone());
+    let workbench = HostSync::new(exthost::WakingSender::new(sender, inbox.waker()));
+    let handler = main_thread(inbox.waker(), unbounded().0, WorkbenchOutbox::new(messages, unbounded().0));
+    let (host, mut peer) = ExtensionHost::silent(inbox);
+    let mut session = Session::new(host);
+    session.main_thread = Some(Box::new(handler));
+    let extension = exthost::scan::ScannedExtension {
+        id: "example.test".into(), location: std::env::temp_dir(), description: json!({ "identifier": { "value": "example.test" } }).into(),
+    };
+    let mut added = jobs.run_extensions(Job::Delta(vec![extension], Vec::new()));
+    let mut removed = jobs.run_extensions(Job::Delta(Vec::new(), vec!["example.test".into()]));
+    session.flush_main_thread();
+    assert_eq!(session.idle_timeout(), Duration::MAX, "the installer wakes the session");
+    // Both results are ready before the session applies either one.
+    for _ in 0..2 {
+        assert!(matches!(session.host.recv_timeout(Duration::from_secs(5)), Some(exthost::Incoming::Wake)));
+    }
+    let flush = std::thread::spawn(move || session.flush_main_thread());
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut reader = FrameReader::default();
+    let (add, args) = next_request(&mut peer, &mut reader, "$deltaExtensions");
+    assert!(matches!(args.as_slice(), [Arg::Json(delta)] if delta["toAdd"][0]["identifier"]["value"] == "example.test"));
+    assert!(added.try_recv().unwrap().is_none());
+    workbench.send("ExtHostExtensionService", "$test_latency", vec![json!(7)]);
+    if activate {
+        send_message(&mut peer, 1, Message::Request {
+            req: 7, rpc_id: proxy_id("MainThreadExtensionService"), method: "$onWillActivateExtension".into(),
+            args: vec![Arg::Json(json!({ "value": "Example.Test" }))], cancellable: false,
+        });
+        send_message(&mut peer, 2, Message::ReplyOk { req: add, value: Reply::Empty });
+        next_request(&mut peer, &mut reader, "$test_latency");
+        flush.join().unwrap();
+        for mut receipt in [added, removed] {
+            let running = receipt.try_recv().unwrap().expect("both jobs finished").unwrap();
+            assert_eq!(running[0].id, "example.test");
+        }
+        return;
+    }
+    send_message(&mut peer, 1, Message::ReplyOk { req: add, value: Reply::Empty });
+    let (remove, args) = next_request(&mut peer, &mut reader, "$deltaExtensions");
+    assert!(matches!(args.as_slice(), [Arg::Json(delta)] if delta["toRemove"][0]["value"] == "example.test"));
+    let running = added.try_recv().unwrap().expect("the first job was answered before the next delta").unwrap();
+    assert_eq!(running[0].id, "example.test");
+    assert!(removed.try_recv().unwrap().is_none());
+    send_message(&mut peer, 2, Message::ReplyOk { req: remove, value: Reply::Empty });
+    next_request(&mut peer, &mut reader, "$test_latency");
+    flush.join().unwrap();
+    assert!(removed.try_recv().unwrap().expect("the second job was answered").unwrap().is_empty());
 }
 
 /// mainThreadLanguageFeatures.ts `$resolvePasteFileData`: the bytes of the data transfer's file, read on the session
@@ -410,4 +543,22 @@ fn folder_changes_and_activations_pass_a_waiting_provider() {
     }
     assert!(matches!(&received[0], HostEvent::Request(request) if request.method == "$registerCommand"));
     assert!(matches!(received[1], HostEvent::CommandActivated(..)));
+}
+
+/// uriIdentityService.ts `asCanonicalUri`: the Bookmarks extension opens `<folder>//<file>`, and `openTextDocument`
+/// rejects when the answer is not the URI the extension host knows the document by (rscode#2090).
+#[test]
+fn a_document_uri_is_normalized_before_it_opens() {
+    let normalized = |path: &str| {
+        let mut uri = json!({ "$mid": 1, "scheme": "file", "path": path, "external": format!("file://{path}"), "query": "q" });
+        normalize_document_uri(&mut uri);
+        uri
+    };
+    for path in ["/ws//a b.txt", "/ws/./a b.txt", "/ws/x/../a b.txt", "//ws/a b.txt"] {
+        assert_eq!(normalized(path), json!({ "$mid": 1, "scheme": "file", "path": "/ws/a b.txt", "query": "q" }));
+    }
+    let mut provided = json!({ "$mid": 1, "scheme": "memfs", "path": "/x:" });
+    normalize_document_uri(&mut provided);
+    assert_eq!(provided["path"], "/x:", "a drive is a folder name for another scheme");
+    assert_eq!(normalized("/ws/a.txt")["external"], "file:///ws/a.txt", "a normal path keeps its URI as it is");
 }
