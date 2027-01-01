@@ -863,6 +863,26 @@ impl Workbench {
         self.tree_views.views.iter().any(|view| view.webview && view.id == panel.view_type && self.tree_view_body_visible(view.id))
     }
 
+    /// Maximizing and restoring can both precede the next paint. The hidden groups still have active tabs,
+    /// so neither editors_changed nor the native view's hidden state can retire these requests in time.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn cancel_editor_webview_focus(&self, part: u32, keep_group: Option<u32>) {
+        if self.webview_panels.panels.is_empty() {
+            return;
+        }
+        for group in self.part_groups(part) {
+            if keep_group == Some(group) {
+                continue;
+            }
+            let Some(editor) = self.editors.group_active_tab(group) else { continue };
+            for panel in &self.webview_panels.panels {
+                if let Some(page) = panel.page_focus() && panel.shows(editor) {
+                    page.cancel();
+                }
+            }
+        }
+    }
+
     /// The side bar can hide and reopen before update_webview_views runs. Retire the page's pending request on
     /// the first transition and give the retained document a fresh generation on the second.
     #[cfg(any(target_os = "macos", test))]
@@ -1908,6 +1928,65 @@ mod tests {
     }
 
     #[gpui::test]
+    fn maximizing_a_group_cancels_only_hidden_webview_requests_before_paint(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = page_focus_window(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            add_chat_panel(workbench, "chat", window, cx);
+            add_chat_panel(workbench, "other", window, cx);
+            workbench.reveal_webview_panel("chat", &json!({ "viewColumn": SIDE_GROUP, "preserveFocus": true }), window, cx);
+            let other = workbench.editors.id;
+            let (chat, _) = workbench.webview_editor_group("chat").unwrap();
+            assert_ne!(other, chat);
+            window.focus(&workbench.editor_focus, cx);
+            let generation = window.focus_request_generation();
+            let (stale, _) = queue_page_focus(workbench, "chat", window, cx);
+            let (kept, other_focus) = queue_page_focus(workbench, "other", window, cx);
+            let toggle = "workbench.action.toggleMaximizeEditorGroup";
+            drop(workbench.execute_command(toggle, Vec::new(), window, cx));
+            let grid = workbench.editor_groups.part_grid(workbench.editor_groups.part).unwrap();
+            assert!(grid.groups().contains(&chat), "the hidden group still owns its active tab");
+            assert_eq!(grid.bounds().into_iter().map(|(id, _)| id).collect::<Vec<_>>(), [other]);
+            assert!(!may_take(workbench, "chat", window));
+            drop(workbench.execute_command(toggle, Vec::new(), window, cx));
+            assert!(may_take(workbench, "chat", window));
+            assert_eq!(window.focus_request_generation(), generation);
+
+            workbench.focus_webview_element("chat", stale, window, cx);
+            assert!(workbench.editor_focus.is_focused(window));
+            assert_eq!(workbench.editors.id, other);
+            workbench.focus_webview_element("other", kept, window, cx);
+            assert!(other_focus.is_focused(window), "the maximized group's page remained visible");
+            let (fresh, focus) = queue_page_focus(workbench, "chat", window, cx);
+            workbench.focus_webview_element("chat", fresh, window, cx);
+            assert!(focus.is_focused(window));
+            assert_eq!(workbench.editors.id, chat);
+        });
+    }
+
+    #[gpui::test]
+    fn maximizing_a_panel_or_side_bar_cancels_webview_focus_in_the_editor_area(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = page_focus_window(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            add_chat_panel(workbench, "chat", window, cx);
+            for toggle in ["workbench.action.toggleMaximizedPanel", "workbench.action.toggleMaximizedAuxiliaryBar"] {
+                window.focus(&workbench.editor_focus, cx);
+                let generation = window.focus_request_generation();
+                let (stale, _) = queue_page_focus(workbench, "chat", window, cx);
+                drop(workbench.execute_command(toggle, Vec::new(), window, cx));
+                assert!(!may_take(workbench, "chat", window), "{toggle} hides the editor");
+                drop(workbench.execute_command(toggle, Vec::new(), window, cx));
+                assert!(may_take(workbench, "chat", window), "{toggle} restored the editor");
+                assert_eq!(window.focus_request_generation(), generation);
+                let (fresh, focus) = queue_page_focus(workbench, "chat", window, cx);
+                workbench.focus_webview_element("chat", stale, window, cx);
+                assert!(workbench.editor_focus.is_focused(window));
+                workbench.focus_webview_element("chat", fresh, window, cx);
+                assert!(focus.is_focused(window));
+            }
+        });
+    }
+
+    #[gpui::test]
     fn a_webview_request_yields_to_later_focus_in_another_split(cx: &mut gpui::TestAppContext) {
         let (workbench, cx) = page_focus_window(cx);
         workbench.update_in(cx, |workbench, window, cx| {
@@ -1972,6 +2051,28 @@ mod tests {
             assert_eq!(workbench.editors.id, other);
             workbench.focus_webview_element("chat", after, window, cx);
             assert!(focus.is_focused(window), "the page can ask again after dismissal");
+        });
+    }
+
+    #[gpui::test]
+    fn a_plain_context_menu_also_cancels_webview_focus_when_it_only_blurs(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = page_focus_window(cx);
+        workbench.update_in(cx, |workbench, window, cx| {
+            add_chat_panel(workbench, "chat", window, cx);
+            window.blur(cx);
+            workbench.show_context_menu(crate::menus::MenuId::EditorTabsBarContext, &Default::default(), Bounds::default(), Vec::new(), window, cx);
+            let menu = workbench.context_menu.as_ref().unwrap();
+            assert!(menu.webview.is_none() && menu.focus_to_return.is_none());
+            let (during, _) = queue_page_focus(workbench, "chat", window, cx);
+            let generation = window.focus_request_generation();
+            workbench.hide_context_menu(window, cx);
+            assert_eq!(window.focus_request_generation(), generation);
+            assert!(may_take(workbench, "chat", window));
+            workbench.focus_webview_element("chat", during, window, cx);
+            assert!(window.focused(cx).is_none(), "dismissal cancels requests even without a webview owner");
+            let (after, focus) = queue_page_focus(workbench, "chat", window, cx);
+            workbench.focus_webview_element("chat", after, window, cx);
+            assert!(focus.is_focused(window));
         });
     }
 
