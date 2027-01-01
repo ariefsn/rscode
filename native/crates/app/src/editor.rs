@@ -212,7 +212,17 @@ impl TextDocument {
     }
 
     pub fn is(&self, scheme: &str, path: &Path) -> bool {
-        self.scheme == scheme && self.path == path
+        if self.scheme != scheme || self.path != path {
+            return false;
+        }
+        if scheme == "file" || self.path.as_os_str() == path.as_os_str() {
+            return true;
+        }
+        // resources.ts ExtUri.getComparisonKey keeps a provider's query and fragment verbatim.
+        // Path comparison alone would fold separators even inside a query containing a URL.
+        let (stored, stored_fragment) = split_fragment(scheme, &self.path);
+        let (requested, fragment) = split_fragment(scheme, path);
+        stored_fragment == fragment && split_query(scheme, stored).1 == split_query(scheme, requested).1
     }
 
     /// For a Windows file tab, URI.toString folds the UNC host but preserves the share and file path.

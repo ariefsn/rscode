@@ -1235,6 +1235,29 @@ fn workbench_open_normalizes_only_file_system_provider_paths(cx: &mut TestAppCon
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// ExtUri.getComparisonKey distinguishes URLs in a provider query, even for the same normalized path.
+#[gpui::test]
+fn open_document_preserves_separators_in_a_provider_query(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("open-provider-query-separators", cx);
+    let queries = ["https://example.invalid/a//b", "https://example.invalid/a/b", "https://example.invalid/a/./b"];
+    for (index, query) in queries.into_iter().enumerate() {
+        let uri = json!({ "scheme": "memfs", "authority": "store", "path": "/dir//a.txt", "query": query });
+        let args = [uri, Value::Null, json!(query.as_bytes()), json!(index != 1)];
+        let opened = workbench.update_in(cx, |w, window, cx| w.answer_host_request("MainThreadDocuments", "$tryOpenDocument", &args, window, cx)).unwrap();
+        assert_eq!(opened["path"], "/dir/a.txt");
+        assert_eq!(opened["query"], query);
+    }
+    workbench.read_with(cx, |w, _| {
+        assert_eq!(w.editors.models.len(), queries.len());
+        for query in queries {
+            let resource = PathBuf::from(format!("//store/dir/a.txt?{query}"));
+            let model = w.editors.model("memfs", &resource).unwrap();
+            assert_eq!(model.document().lines, [query]);
+        }
+    });
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// workspace.test.ts `openTextDocument, actual casing first`: case applies to the path, never to the query.
 #[gpui::test]
 fn open_document_keeps_provider_queries_distinct_when_paths_ignore_case(cx: &mut TestAppContext) {
