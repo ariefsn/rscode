@@ -125,8 +125,12 @@ impl Native {
         self.view.clone()
     }
 
-    pub(super) fn hide(&self) {
+    pub(super) fn cancel_open_panel(&self) {
         self.ui.ivars().panels.cancel();
+    }
+
+    pub(super) fn hide(&self) {
+        self.cancel_open_panel();
         // GPUI hides an element's view in a frame that does not paint it.
         if self.window.is_some() || self.view.isHidden() {
             return;
@@ -537,10 +541,15 @@ const CHECK_PANEL_DOCUMENT: &str = r#"(generation, opening, closed) => {
         top.getComputedStyle(frame).visibility !== 'visible' || document.hidden) return false;
     if (opening) {
         if (!root.fileInputGeneration) {
-            addEventListener('pagehide', () => {
+            const retire = () => {
+                document.removeEventListener('visibilitychange', checkVisibility);
+                removeEventListener('pagehide', retire);
                 webkit.messageHandlers[closed].postMessage(root.fileInputGeneration);
                 delete root.fileInputGeneration;
-            }, { once: true });
+            };
+            const checkVisibility = () => { if (document.hidden) retire(); };
+            document.addEventListener('visibilitychange', checkVisibility);
+            addEventListener('pagehide', retire);
         }
         root.fileInputGeneration = generation;
     }
