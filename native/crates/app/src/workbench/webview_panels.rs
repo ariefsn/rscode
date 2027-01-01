@@ -1836,9 +1836,9 @@ mod tests {
             assert_eq!(both(workbench, window), [false, true], "h2's tab covers h1's");
             workbench.reveal_webview_panel("h1", &json!({ "viewColumn": SIDE_GROUP, "preserveFocus": true }), window, cx);
             assert_eq!(both(workbench, window), [true, true], "beside the active editor");
-            workbench.editor_groups.grid.as_mut().unwrap().maximize(workbench.editors.id);
+            drop(workbench.execute_command("workbench.action.toggleMaximizeEditorGroup", Vec::new(), window, cx));
             assert_eq!(both(workbench, window), [false, true], "the maximized group hides the split");
-            workbench.editor_groups.grid.as_mut().unwrap().restore();
+            drop(workbench.execute_command("workbench.action.toggleMaximizeEditorGroup", Vec::new(), window, cx));
 
             let data = json!({ "clientX": 10, "clientY": 20, "context": {} });
             workbench.handle_webview_event(WebviewEvent { id: "h2".into(), channel: "did-context-menu".into(), data, read: None }, window, cx);
