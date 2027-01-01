@@ -47,7 +47,8 @@ fn cannot_open(scheme: &str, path: &Path, detail: &str) -> Value {
 
 impl Workbench {
     pub(crate) fn register_decoration_type(&mut self, key: &str, options: &Value, cx: &mut Context<Self>) {
-        let order = self.editors.decoration_types.values().map(|decoration_type| decoration_type.order + 1).max().unwrap_or(0);
+        let order = self.editors.next_decoration_order;
+        self.editors.next_decoration_order += 1;
         if let Some(replaced) = self.editors.decoration_types.insert(key.to_string(), DecorationType::new(options, order)) {
             self.release_gutter_icons(replaced.gutter_icons, cx);
         }
@@ -67,7 +68,7 @@ impl Workbench {
                         let icon = GutterIcon::new(bytes, size, themed);
                         let _ = workbench.update(cx, |workbench, cx| {
                             // A restarted host counts its keys from the start again.
-                            if !workbench.is_current_host(start) {
+                            if !workbench.is_current_host(start) || workbench.editors.decoration_types.get(&key).is_none_or(|current| current.order != order) {
                                 return;
                             }
                             workbench.set_gutter_icon(&key, kinds, icon, cx);
@@ -96,7 +97,7 @@ impl Workbench {
 
     /// Frees the decoded images of icons no type has any more: GPUI keeps both an image it decoded and its texture
     /// until told otherwise.
-    fn release_gutter_icons(&self, icons: [Option<GutterIcon>; 2], cx: &mut Context<Self>) {
+    pub(super) fn release_gutter_icons(&self, icons: [Option<GutterIcon>; 2], cx: &mut gpui::App) {
         for image in icons.into_iter().flatten().map(|icon| icon.image) {
             let used = self.editors.decoration_types.values().flat_map(|decoration_type| decoration_type.gutter_icons.iter().flatten()).any(|icon| icon.image.id() == image.id());
             // Deferred, because the texture is found through a window, and this one is being updated.

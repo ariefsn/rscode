@@ -249,6 +249,14 @@ fn a_gutter_icons_image_goes_with_the_last_type_that_has_it(cx: &mut TestAppCont
     // Registered again without an icon, then removed.
     request("$registerTextEditorDecorationType", vec![json!("probe"), json!("two"), json!({})], cx);
     assert!(!cached(cx));
+
+    request("$registerTextEditorDecorationType", vec![json!("probe"), json!("new"), options], cx);
+    request("$trySetDecorationsFast", vec![json!(id), json!("new"), json!([1, 1, 1, 1])], cx);
+    assert!(cached(cx));
+    drop(workbench);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+    assert!(!cx.cx.update(|app| image.is_asset_cached(app)), "the window released both theme claims");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -266,6 +274,13 @@ fn a_late_gutter_icon_of_a_replaced_host_is_dropped(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(!has_icon(cx));
+    workbench.update(cx, |workbench, cx| {
+        workbench.register_decoration_type("type1", &options, cx);
+        workbench.remove_decoration_type("type1", cx);
+        workbench.register_decoration_type("type1", &json!({}), cx);
+    });
+    cx.run_until_parked();
+    assert!(!has_icon(cx), "a reused key ignores the first registration's late file");
     workbench.update(cx, |workbench, cx| workbench.register_decoration_type("type1", &options, cx));
     cx.run_until_parked();
     assert!(has_icon(cx), "the running host's icon");
@@ -763,6 +778,13 @@ fn save_document_answers_after_the_save_dialog(cx: &mut TestAppContext) {
     requests.unbounded_send(crate::main_thread::HostRequest { proxy: "MainThreadDocuments", method: "$trySaveDocument".into(), args: vec![uri], reply }).unwrap();
     cx.run_until_parked();
     assert!(answer.try_recv().is_err(), "no answer while the save dialog is open");
+    // Another request of the host is answered meanwhile: a formatter may need it before the save goes on.
+    let other = dir.join("other.txt");
+    std::fs::write(&other, "other").unwrap();
+    let (reply, opened) = std::sync::mpsc::channel();
+    requests.unbounded_send(crate::main_thread::HostRequest { proxy: "MainThreadDocuments", method: "$tryOpenDocument".into(), args: vec![file_uri(&other), Value::Null, Value::Null, json!(true)], reply }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(opened.try_recv().unwrap().unwrap()["path"], file_uri(&other)["path"]);
     let target = dir.join("saved.txt");
     workbench.update_in(cx, |workbench, window, cx| {
         workbench.with_current_quick_input(window, cx, |input| input.edit_input(|input_box| input_box.set_value(target.to_string_lossy().into_owned())));

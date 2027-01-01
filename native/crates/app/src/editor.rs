@@ -1163,6 +1163,8 @@ pub struct EditorGroup {
     pub drawn: Option<u32>,
     /// `$registerTextEditorDecorationType` render options by decoration type key, read once.
     pub decoration_types: HashMap<String, decoration_types::DecorationType>,
+    /// A late icon read belongs to one registration, even when the host reuses its key.
+    pub next_decoration_order: usize,
     pub disposed: model_service::DisposedModels,
     /// The workbench's `IUndoRedoService`, shared by its text models and its file edits.
     pub undo_redo: edit_stack::UndoService,
