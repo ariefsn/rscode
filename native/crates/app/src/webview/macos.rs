@@ -61,7 +61,7 @@ impl Webview {
         let Some(page) = self.page_focus() else { return };
         // A maximized group can leave other groups' tabs active while GPUI hides their elements. Invalidate any
         // request still in flight before the next paint shows such an element again.
-        if page.queued.get() && self.native.view.isHiddenOrHasHiddenAncestor() {
+        if page.queued.get().is_some() && self.native.view.isHiddenOrHasHiddenAncestor() {
             page.hide();
         }
         if let Some(generation) = page.show() {
@@ -70,9 +70,9 @@ impl Webview {
     }
 
     /// Route to the window that actually owns the element. A move can leave it unattached for a frame.
-    pub(crate) fn page_focus_window(&self, generation: u64) -> Option<gpui::AnyWindowHandle> {
+    pub(crate) fn page_focus_window(&self, request: u64) -> Option<gpui::AnyWindowHandle> {
         let page = self.native.page_focus.as_ref()?;
-        self.native.window.filter(|_| page.pending(generation))
+        self.native.window.filter(|_| page.pending(request))
     }
 
     /// Resolve the handle only at dispatch, after the target window and the page have been checked again.
@@ -105,7 +105,7 @@ impl Native {
     /// cursor is the page's while the pointer is over it. A child view of GPUI's view, as `new` makes, shows GPUI's
     /// arrow there: GPUI's cursor rect covers the whole window.
     pub(super) fn element(window: &mut Window, cx: &mut App, resources: Rc<Resources>, url: String) -> Self {
-        let page_focus = Rc::new(PageFocus::default());
+        let page_focus = Rc::new(PageFocus::new(window.focus_request_generation_reader()));
         let view = web_view(resources, url, Some(Rc::downgrade(&page_focus)));
         let handle = Window::window_handle(window);
         // SAFETY: `view` is a live WKWebView, an NSView, made above and in no view hierarchy. GPUI retains it until the
@@ -149,6 +149,9 @@ impl Native {
         // the main thread. GPUI controls its frame, visibility and superview until the last clone drops.
         match unsafe { NativeView::new(NonNull::from(&*self.view).cast(), window, cx) } {
             Ok(element) => {
+                if let Some(page) = &self.page_focus {
+                    page.set_focus_reader(window.focus_request_generation_reader());
+                }
                 self.element = Some(element);
                 self.window = Some(handle);
             }
@@ -589,8 +592,8 @@ define_class!(
                 let Ok(generation) = text.to_string().parse::<u64>() else { return };
                 // SAFETY: WebKit supplies a live message on the main thread. The sending WKWebView may have gone away.
                 let view = unsafe { message.webView() };
-                if view.as_deref().is_some_and(can_focus_page) && page.queue(generation) {
-                    let event = WebviewEvent { id: state.resources.id.clone(), channel: PAGE_FOCUS_HANDLER.into(), data: generation.into(), read: None };
+                if view.as_deref().is_some_and(can_focus_page) && let Some(request) = page.queue(generation) {
+                    let event = WebviewEvent { id: state.resources.id.clone(), channel: PAGE_FOCUS_HANDLER.into(), data: request.into(), read: None };
                     let _ = state.resources.events.unbounded_send(event);
                 }
                 return;

@@ -3,6 +3,8 @@
 //! WebView2 on Windows (`windows.rs`). Each `Native` creates, places and focuses its view and hands requests and
 //! messages to `Resources`; everything else is here.
 
+#[cfg(any(target_os = "macos", test))]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -94,31 +96,50 @@ pub struct WebviewEvent {
     pub read: Option<ResourceRead>,
 }
 
-/// One WKWebView can outlive its content and move between GPUI windows. The script echoes the generation it saw
-/// when it asked for focus. A panel handle alone can already name another webview when the workbench reads the event.
+/// The script echoes the generation of its visible page. The native event carries a separate request id because
+/// another GPUI focus request can supersede the first one without changing the document or even the focused handle.
 #[cfg(any(target_os = "macos", test))]
-#[derive(Default)]
 pub(crate) struct PageFocus {
-    generation: std::cell::Cell<u64>,
-    hidden: std::cell::Cell<bool>,
-    queued: std::cell::Cell<bool>,
+    generation: Cell<u64>,
+    hidden: Cell<bool>,
+    read_focus: RefCell<Box<dyn Fn() -> u64>>,
+    queued: Cell<Option<PageFocusRequest>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy)]
+struct PageFocusRequest {
+    id: u64,
+    focus_generation: u64,
 }
 
 #[cfg(any(target_os = "macos", test))]
 impl PageFocus {
-    fn renew(&self) -> u64 {
+    pub(crate) fn new(read_focus: impl Fn() -> u64 + 'static) -> Self {
+        Self { generation: Cell::new(0), hidden: Cell::new(false), read_focus: RefCell::new(Box::new(read_focus)), queued: Cell::new(None) }
+    }
+
+    fn set_focus_reader(&self, read_focus: impl Fn() -> u64 + 'static) {
+        *self.read_focus.borrow_mut() = Box::new(read_focus);
+    }
+
+    fn next_id() -> u64 {
         use std::sync::atomic::{AtomicU64, Ordering};
-        // A newly created webview must not reuse the generation of a disposed one, even for the same panel.
+        // A newly created webview must not reuse the ids of a disposed one, even for the same panel.
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let generation = NEXT.fetch_add(1, Ordering::Relaxed);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn renew(&self) -> u64 {
+        let generation = Self::next_id();
         self.generation.set(generation);
-        self.queued.set(false);
+        self.cancel();
         generation
     }
 
     pub(crate) fn hide(&self) {
         self.hidden.set(true);
-        self.queued.set(false);
+        self.cancel();
     }
 
     pub(crate) fn show(&self) -> Option<u64> {
@@ -129,17 +150,31 @@ impl PageFocus {
         generation != 0 && !self.hidden.get() && self.generation.get() == generation
     }
 
-    /// Coalesce repeated calls while the window's event task is waiting to run.
-    fn queue(&self, generation: u64) -> bool {
-        self.current(generation) && !self.queued.replace(true)
+    /// Sample the owning window at the WebKit callback. Coalesce only until GPUI requests focus again.
+    fn queue(&self, generation: u64) -> Option<u64> {
+        if !self.current(generation) {
+            return None;
+        }
+        let focus_generation = (self.read_focus.borrow())();
+        if self.queued.get().is_some_and(|request| request.focus_generation == focus_generation) {
+            return None;
+        }
+        let id = Self::next_id();
+        self.queued.set(Some(PageFocusRequest { id, focus_generation }));
+        Some(id)
     }
 
-    fn pending(&self, generation: u64) -> bool {
-        self.current(generation) && self.queued.get()
+    fn pending(&self, id: u64) -> bool {
+        self.queued.get().is_some_and(|request| request.id == id)
     }
 
-    pub(crate) fn take(&self, generation: u64) -> bool {
-        self.current(generation) && self.queued.replace(false)
+    pub(crate) fn cancel(&self) {
+        self.queued.set(None);
+    }
+
+    pub(crate) fn take(&self, id: u64, focus_generation: u64) -> bool {
+        // A stale event (including a deferred one) cannot consume a newer request from the same document.
+        self.pending(id) && self.queued.take().is_some_and(|request| request.focus_generation == focus_generation)
     }
 
     /// The WKScriptMessageHandler's queue step in a GPUI test without WebKit.
@@ -149,8 +184,7 @@ impl PageFocus {
             0 => self.renew(),
             current => current,
         };
-        assert!(self.queue(generation));
-        generation
+        self.queue(generation).expect("a new request from a visible page")
     }
 }
 
@@ -1104,41 +1138,43 @@ mod tests {
 
     #[test]
     fn a_webview_focus_request_belongs_to_one_visible_page() {
-        let page = PageFocus::default();
-        assert!(!page.queue(0));
+        let page = PageFocus::new(|| 0);
+        assert!(page.queue(0).is_none());
         let first = page.renew();
-        assert!(!page.take(first), "a generation alone is not a request");
-        assert!(page.queue(first));
-        assert!(!page.queue(first), "coalesce repeated focus calls");
+        let original = page.queue(first).unwrap();
+        assert!(!page.take(first, 0), "a generation alone is not a request");
+        assert!(page.queue(first).is_none(), "coalesce repeated focus calls");
         assert_eq!(page.show(), None, "another frame of the same page");
-        assert!(page.pending(first), "routing to another window leaves the request pending");
+        assert!(page.pending(original), "routing to another window leaves the request pending");
         page.hide();
-        assert!(!page.pending(first));
-        assert!(!page.queue(first));
+        assert!(!page.pending(original));
+        assert!(page.queue(first).is_none());
         let hidden = page.renew();
-        assert!(!page.queue(hidden), "receiving content leaves a hidden page hidden");
+        assert!(page.queue(hidden).is_none(), "receiving content leaves a hidden page hidden");
         let shown = page.show().unwrap();
-        assert!(!page.queue(hidden), "a message sent before the reveal");
-        assert!(page.queue(shown));
-        assert!(!page.take(first), "hiding even a retained page invalidates the request");
-        assert!(page.take(shown), "the stale request did not consume the new one");
-        assert!(!page.take(shown));
-        assert!(page.queue(shown));
+        assert!(page.queue(hidden).is_none(), "a message sent before the reveal");
+        let current = page.queue(shown).unwrap();
+        assert!(!page.take(original, 0), "hiding even a retained page invalidates the request");
+        assert!(page.take(current, 0), "the stale request did not consume the new one");
+        assert!(!page.take(current, 0));
+        let before_replacement = page.queue(shown).unwrap();
         let content = page.renew();
-        assert!(!page.take(shown), "replacement content");
-        assert!(!page.queue(shown), "a late message from the old script");
-        assert!(page.queue(content));
-        assert!(page.pending(content));
+        assert!(!page.take(before_replacement, 0), "replacement content");
+        assert!(page.queue(shown).is_none(), "a late message from the old script");
+        let deferred = page.queue(content).unwrap();
+        assert!(page.pending(deferred));
         page.hide();
+        page.set_focus_reader(|| 42);
         let attached = page.show().unwrap();
-        assert!(!page.take(content), "reattached before deferred focus");
-        assert!(page.queue(attached));
-        assert!(page.pending(attached));
-        let recreated = PageFocus::default();
+        assert!(!page.take(deferred, 0), "reattached before deferred focus");
+        let moved = page.queue(attached).unwrap();
+        assert!(page.take(moved, 42), "the callback reads the new window's focus counter");
+        let disposed = page.queue(attached).unwrap();
+        let recreated = PageFocus::new(|| 42);
         let fresh = recreated.renew();
-        assert!(recreated.queue(fresh));
-        assert!(!recreated.take(attached), "the panel id was reused");
-        assert!(recreated.take(fresh));
+        let request = recreated.queue(fresh).unwrap();
+        assert!(!recreated.take(disposed, 42), "the panel id was reused");
+        assert!(recreated.take(request, 42));
     }
 
     #[test]

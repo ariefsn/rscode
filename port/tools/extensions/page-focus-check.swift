@@ -27,9 +27,9 @@ let frame = document.querySelector('iframe');
 const content = generation => globalThis.__vscodeSetPageFocus?.(generation, { contents: source })?.contents ?? source;
 const writePage = contents => {
     const parsed = new DOMParser().parseFromString(structuredClone(contents), 'text/html');
-    // index.html's `getDefaultScript`, ahead of the scripts the app adds: the content does not see the host page as its parent.
+    // pre/index.html's getVsCodeApiScript runs before the app's script, including its attempt to clear frameElement.
     const defaults = parsed.createElement('script');
-    defaults.textContent = 'window.parent = window; window.top = window;';
+    defaults.textContent = 'window.parent = window; window.top = window; window.frameElement = null;';
     parsed.head.prepend(defaults);
     parsed.querySelectorAll('script').forEach(script => script.setAttribute('nonce', 'check'));
     frame.contentDocument.open();
