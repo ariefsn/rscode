@@ -340,8 +340,8 @@ fn web_view(window: &Window, resources: Rc<Resources>, url: String, page_focus: 
     unsafe { configuration.preferences().setElementFullscreenEnabled(true) };
     // SAFETY: a getter on the configuration made above, on the main thread.
     let content = unsafe { configuration.userContentController() };
-    let origin = Rc::new(url::Url::parse(&url).expect("host page URL"));
-    let bridge = MessageHandler::new(mtm, resources.clone(), origin.clone(), None);
+    let origin = Rc::new(resources.host_url.clone());
+    let bridge = MessageHandler::new(mtm, resources.clone(), None);
     // SAFETY: main thread; the controller retains the handlers and scripts. Each name is added once per configuration.
     unsafe {
         content.addScriptMessageHandler_name(ProtocolObject::from_ref(&*bridge), &NSString::from_str(MESSAGE_HANDLER));
@@ -350,7 +350,7 @@ fn web_view(window: &Window, resources: Rc<Resources>, url: String, page_focus: 
         let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(WKUserScript::alloc(mtm), &NSString::from_str(INPUT_COLOR_SCHEME_SCRIPT), WKUserScriptInjectionTime::AtDocumentStart, true);
         content.addUserScript(&script);
         if let Some(page_focus) = page_focus {
-            let focus = MessageHandler::new(mtm, resources, origin.clone(), Some(page_focus));
+            let focus = MessageHandler::new(mtm, resources, Some(page_focus));
             content.addScriptMessageHandler_name(ProtocolObject::from_ref(&*focus), &NSString::from_str(PAGE_FOCUS_HANDLER));
             let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(WKUserScript::alloc(mtm), &NSString::from_str(PAGE_FOCUS_SCRIPT), WKUserScriptInjectionTime::AtDocumentStart, true);
             content.addUserScript(&script);
@@ -608,7 +608,7 @@ define_class!(
                 let frame = message.frameInfo();
                 (frame.isMainFrame(), frame.request().URL())
             };
-            if !main_frame || !url.and_then(|url| url.absoluteString()).is_some_and(|url| is_host_page(&self.ivars().origin, &url.to_string())) {
+            if !main_frame || !url.and_then(|url| url.absoluteString()).is_some_and(|url| is_host_page(&self.ivars().resources.host_url, &url.to_string())) {
                 return;
             }
             // SAFETY: WebKit passes a valid message; `body` returns a retained object.
@@ -633,13 +633,12 @@ define_class!(
 
 struct MessageState {
     resources: Rc<Resources>,
-    origin: Rc<url::Url>,
     page_focus: Option<std::rc::Weak<PageFocus>>,
 }
 
 impl MessageHandler {
-    fn new(mtm: MainThreadMarker, resources: Rc<Resources>, origin: Rc<url::Url>, page_focus: Option<std::rc::Weak<PageFocus>>) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(MessageState { resources, origin, page_focus });
+    fn new(mtm: MainThreadMarker, resources: Rc<Resources>, page_focus: Option<std::rc::Weak<PageFocus>>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(MessageState { resources, page_focus });
         // SAFETY: `init` of NSObject on the object allocated above, whose ivars are set.
         unsafe { msg_send![super(this), init] }
     }
@@ -947,6 +946,12 @@ impl SchemeHandler {
         let request = unsafe { task.request() };
         let Some(url) = request.URL() else { return respond(task, (404, Vec::new(), Vec::new())) };
         let scheme = url.scheme().map(|scheme| scheme.to_string().to_ascii_lowercase()).unwrap_or_default();
+        // Only HTTPS may fall through to NSURLSession. NSURL's path accessor decodes escapes.
+        if scheme != "https" {
+            let Some(uri) = url.absoluteString() else { return respond(task, (404, Vec::new(), Vec::new())) };
+            let method = request.HTTPMethod().map(|method| method.to_string()).unwrap_or_default();
+            return respond(task, self.ivars().resources.serve_host(&method, &uri.to_string()));
+        }
         let host = url.host().map(|host| host.to_string().to_ascii_lowercase()).unwrap_or_default();
         let path = url.path().map(|path| path.to_string()).unwrap_or_default();
         let query = url.query().map(|query| crate::uri::percent_decode(&query.to_string())).unwrap_or_default();
