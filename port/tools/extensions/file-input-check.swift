@@ -63,7 +63,7 @@ let script = try String(contentsOfFile: CommandLine.arguments[1], encoding: .utf
 
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
-let frames = Frames()
+let frames = MainActor.assumeIsolated { Frames() }
 let configuration = WKWebViewConfiguration()
 configuration.setURLSchemeHandler(frames, forURLScheme: "vscode-webview")
 let controller = configuration.userContentController
