@@ -550,15 +550,15 @@ fn folder_changes_and_activations_pass_a_waiting_provider() {
 #[test]
 fn a_document_uri_is_normalized_before_it_opens() {
     let normalized = |path: &str| {
-        let mut uri = json!({ "$mid": 1, "scheme": "file", "path": path, "external": format!("file://{path}"), "query": "q" });
-        normalize_document_uri(&mut uri);
-        uri
+        let uri = json!({ "$mid": 1, "scheme": "file", "path": path, "external": format!("file://{path}"), "query": "q" });
+        normalize_document_uri(&uri).unwrap_or(uri)
     };
     for path in ["/ws//a b.txt", "/ws/./a b.txt", "/ws/x/../a b.txt", "//ws/a b.txt"] {
         assert_eq!(normalized(path), json!({ "$mid": 1, "scheme": "file", "path": "/ws/a b.txt", "query": "q" }));
     }
-    let mut provided = json!({ "$mid": 1, "scheme": "memfs", "path": "/x:" });
-    normalize_document_uri(&mut provided);
-    assert_eq!(provided["path"], "/x:", "a drive is a folder name for another scheme");
+    let provided = json!({ "$mid": 1, "scheme": "memfs", "path": "/x:" });
+    assert!(normalize_document_uri(&provided).is_none(), "a drive is a folder name for another scheme");
+    let alias = json!({ "$mid": 1, "scheme": "memfs", "authority": "server", "path": "/x:/../A", "query": "ref=Ab//Cd", "fragment": "L2", "fsPath": "/x:/../A", "external": "memfs://server/x%3A/../A" });
+    assert_eq!(normalize_document_uri(&alias), Some(json!({ "$mid": 1, "scheme": "memfs", "authority": "server", "path": "/A", "query": "ref=Ab//Cd", "fragment": "L2" })));
     assert_eq!(normalized("/ws/a.txt")["external"], "file:///ws/a.txt", "a normal path keeps its URI as it is");
 }

@@ -31,6 +31,13 @@ fn file_uri(path: &Path) -> Value {
     crate::editor::uri_value("file", path)
 }
 
+fn added_document_uri(messages: &std::sync::mpsc::Receiver<crate::host_sync::HostMessage>) -> Option<Value> {
+    messages
+        .try_iter()
+        .find(|message| message.method == "$acceptDocumentsAndEditorsDelta" && message.args[0]["addedDocuments"].is_array())
+        .map(|delta| delta.args[0]["addedDocuments"][0]["uri"].clone())
+}
+
 #[cfg(windows)]
 #[gpui::test]
 fn a_definition_reuses_the_unc_tab_in_the_requested_group_before_a_hidden_model(cx: &mut TestAppContext) {
@@ -808,6 +815,119 @@ fn open_document_with_an_encoding_decodes_a_provider_model_again(cx: &mut TestAp
     open(json!("iso88591"), cx).unwrap();
     let document = workbench.read_with(cx, |workbench, _| workbench.editors.model("fake-fs", Path::new("/a/latin.txt")).map(|model| (model.document().lines.join("\n"), model.document().encoding.clone())));
     assert_eq!(document, Some(("café".to_string(), "iso88591".to_string())));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// textEditorService.ts and mainThreadDocuments.ts both call `asCanonicalUri`. extHostDocuments.ts
+/// `ensureDocumentData` looks up the answer in the documents it received, including any unsaved edits.
+#[gpui::test]
+fn open_document_reuses_the_dirty_file_opened_by_workbench_under_an_alias(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("open-document-alias", cx);
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("a.txt"), "disk").unwrap();
+    let (sender, messages) = std::sync::mpsc::channel();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.host = HostSync::new(sender);
+        let opened = workbench.execute_command("_workbench.open", vec![file_uri(&dir.join("sub/../a.txt"))], window, cx);
+        assert!(matches!(opened, crate::commands::Outcome::Ready(Ok(_))));
+        drop(workbench.execute_command("type", vec![json!({ "text": "unsaved " })], window, cx));
+        assert!(workbench.editors.active().unwrap().is_dirty());
+    });
+    let advertised = added_document_uri(&messages).unwrap();
+    for alias in ["sub//../a.txt", "a.txt", "./a.txt"] {
+        let uri = file_uri(&dir.join(alias));
+        let opened = workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request("MainThreadDocuments", "$tryOpenDocument", &[uri], window, cx)).unwrap();
+        assert_eq!(opened, advertised);
+    }
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.editors.all_editors().count(), 1);
+        let editor = workbench.editors.active().unwrap();
+        assert!(editor.text_model().host_reference.is_some());
+        assert!(editor.is_dirty());
+        assert_eq!(editor.document().lines, ["unsaved disk"]);
+        assert_eq!(editor.document().uri(), advertised);
+    });
+    let key = |uri: &Value| crate::uri::Uri::from_json(uri).unwrap().to_string(false);
+    assert_eq!(key(&advertised), key(&file_uri(&dir.join("a.txt"))));
+    assert!(added_document_uri(&messages).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Rust's `Path` ignores repeated separators in an existing model. The host's URI map does not.
+#[gpui::test]
+fn open_document_answers_the_uri_already_sent_for_an_equivalent_path(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("open-document-separators", cx);
+    let (sender, messages) = std::sync::mpsc::channel();
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.host = HostSync::new(sender);
+        workbench.open_file(dir.join(".//far.js"), true, window, cx);
+    });
+    let advertised = added_document_uri(&messages).unwrap();
+    let uri = file_uri(&dir.join("far.js"));
+    assert_ne!(advertised["path"], uri["path"]);
+    let opened = workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request("MainThreadDocuments", "$tryOpenDocument", &[uri], window, cx)).unwrap();
+    assert_eq!(opened, advertised);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// uriIdentityService.ts `asCanonicalUri` normalizes provider paths before the read, leaving the query and
+/// the paths of schemes with only a text content provider as supplied.
+#[gpui::test]
+fn workbench_open_normalizes_only_file_system_provider_paths(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("open-provider-alias", cx);
+    let (sender, messages) = std::sync::mpsc::channel();
+    workbench.update(cx, |workbench, _| {
+        workbench.host = HostSync::new(sender);
+        workbench.file_system_providers.insert("memfs".into(), false);
+    });
+    let path = "/dir//sub/../a.txt";
+    let normalized = "/dir/a.txt";
+    for (scheme, requested, resolved, content) in [
+        ("memfs", normalized, normalized, json!(b"file")),
+        ("late-fs", path, normalized, json!(b"file")),
+        ("text-only", path, path, json!("text")),
+    ] {
+        let mut uri = json!({ "$mid": 1, "scheme": scheme, "authority": "store", "path": path, "query": "ref=Main//x", "fragment": "" });
+        let outcome = workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("_workbench.open", vec![uri.clone()], window, cx));
+        let crate::commands::Outcome::Pending(mut opened) = outcome else { panic!("waiting for the provider") };
+        let asked = messages.try_iter().find(|message| message.method == "resolveTextContent").unwrap();
+        uri["path"] = json!(requested);
+        assert_eq!(asked.args, [uri.clone()]);
+        if scheme == "late-fs" {
+            workbench.update(cx, |workbench, _| {
+                workbench.file_system_providers.insert(scheme.into(), false);
+            });
+        }
+        asked.reply.unwrap().send(Ok(content)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(opened.try_recv().unwrap(), Some(Ok(Value::Null)));
+        uri["path"] = json!(resolved);
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().uri()), uri);
+        let advertised = added_document_uri(&messages).unwrap();
+        assert_eq!(advertised, uri);
+        uri["path"] = json!(path);
+        let opened = workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request("MainThreadDocuments", "$tryOpenDocument", &[uri], window, cx)).unwrap();
+        assert_eq!(opened, advertised);
+        assert!(added_document_uri(&messages).is_none());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// workspace.test.ts `openTextDocument, actual casing first`: case applies to the path, never to the query.
+#[gpui::test]
+fn open_document_keeps_provider_queries_distinct_when_paths_ignore_case(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = workbench_in("open-provider-query", cx);
+    for (scheme, authority) in [("memfs", "store"), (files::user_data::SCHEME, "")] {
+        let open = |path: &str, query: &str, cx: &mut VisualTestContext| {
+            let uri = json!({ "scheme": scheme, "authority": authority, "path": path, "query": query });
+            let args = [uri, Value::Null, json!(b"file"), json!(true)];
+            workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request("MainThreadDocuments", "$tryOpenDocument", &args, window, cx)).unwrap()
+        };
+        let first = open("/dir/A.txt", "ref=Main", cx);
+        assert_eq!(open("/dir/sub//../a.txt", "ref=Main", cx), first);
+        assert_eq!(open("/dir/a.txt", "ref=main", cx)["query"], "ref=main");
+    }
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.models.len()), 4);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
