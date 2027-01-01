@@ -53,15 +53,19 @@ pub fn supported() -> bool {
 }
 
 impl Webview {
+    pub(crate) fn page_focus(&self) -> Option<&PageFocus> {
+        self.native.page_focus.as_deref().filter(|_| self.native.element.is_some())
+    }
+
     pub(crate) fn show_page(&mut self) {
-        let Some(page) = self.native.page_focus.as_ref().filter(|_| self.native.element.is_some()) else { return };
+        let Some(page) = self.page_focus() else { return };
         // A maximized group can leave other groups' tabs active while GPUI hides their elements. Invalidate any
         // request still in flight before the next paint shows such an element again.
         if page.queued.get() && self.native.view.isHiddenOrHasHiddenAncestor() {
             page.hide();
         }
         if let Some(generation) = page.show() {
-            self.post_script(format!("globalThis.__vscodeSetPageFocus('{generation}')"));
+            self.set_page_focus_generation(generation);
         }
     }
 
@@ -72,8 +76,8 @@ impl Webview {
     }
 
     /// Resolve the handle only at dispatch, after the target window and the page have been checked again.
-    pub(crate) fn take_page_focus_handle(&self, generation: u64, window: &Window, cx: &App) -> Option<FocusHandle> {
-        if self.native.window != Some(Window::window_handle(window)) || !self.native.page_focus.as_ref()?.take(generation) || !can_focus_page(&self.native.view) {
+    pub(crate) fn page_focus_handle(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
+        if self.native.window != Some(Window::window_handle(window)) || !can_focus_page(&self.native.view) {
             return None;
         }
         self.focus_handle(cx).filter(|focus| focus.is_rendered(window))

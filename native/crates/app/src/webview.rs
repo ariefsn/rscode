@@ -98,7 +98,7 @@ pub struct WebviewEvent {
 /// when it asked for focus. A panel handle alone can already name another webview when the workbench reads the event.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Default)]
-struct PageFocus {
+pub(crate) struct PageFocus {
     generation: std::cell::Cell<u64>,
     hidden: std::cell::Cell<bool>,
     queued: std::cell::Cell<bool>,
@@ -116,12 +116,12 @@ impl PageFocus {
         generation
     }
 
-    fn hide(&self) {
+    pub(crate) fn hide(&self) {
         self.hidden.set(true);
         self.queued.set(false);
     }
 
-    fn show(&self) -> Option<u64> {
+    pub(crate) fn show(&self) -> Option<u64> {
         self.hidden.replace(false).then(|| self.renew())
     }
 
@@ -138,8 +138,19 @@ impl PageFocus {
         self.current(generation) && self.queued.get()
     }
 
-    fn take(&self, generation: u64) -> bool {
+    pub(crate) fn take(&self, generation: u64) -> bool {
         self.current(generation) && self.queued.replace(false)
+    }
+
+    /// The WKScriptMessageHandler's queue step in a GPUI test without WebKit.
+    #[cfg(test)]
+    pub(crate) fn queue_for_test(&self) -> u64 {
+        let generation = match self.generation.get() {
+            0 => self.renew(),
+            current => current,
+        };
+        assert!(self.queue(generation));
+        generation
     }
 }
 
@@ -180,9 +191,9 @@ fn pre_dir_on(app_root: &Path, os: Os) -> PathBuf {
 
 impl Webview {
     #[cfg(all(test, target_os = "windows"))]
-    pub(crate) fn for_focus_test(got_focus: Rc<std::cell::Cell<Option<u64>>>, keyboard: Rc<std::cell::Cell<bool>>) -> Self {
+    pub(crate) fn for_focus_test(id: &str, got_focus: Rc<std::cell::Cell<Option<u64>>>, keyboard: Rc<std::cell::Cell<bool>>) -> Self {
         let native = Native::for_focus_test(got_focus, keyboard);
-        let resources = Rc::new(Resources { id: String::new(), pre_dir: PathBuf::new(), roots: RefCell::default(), events: futures::channel::mpsc::unbounded().0 });
+        let resources = Rc::new(Resources { id: id.into(), pre_dir: PathBuf::new(), roots: RefCell::default(), events: futures::channel::mpsc::unbounded().0 });
         Self { native, resources, pending: None }
     }
 
@@ -259,6 +270,11 @@ impl Webview {
         self.post_script(format!("globalThis.__vscodeWebviewHost.post({}, {})", json!(channel), data));
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn set_page_focus_generation(&mut self, generation: u64) {
+        self.post_script(format!("globalThis.__vscodeSetPageFocus('{generation}')"));
+    }
+
     fn post_script(&mut self, script: String) {
         match &mut self.pending {
             Some(pending) => pending.push(script),
@@ -282,6 +298,10 @@ impl Webview {
     /// The native view, for `place` from a paint callback.
     pub fn view(&self) -> View {
         self.native.view()
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.resources.id
     }
 
     pub fn hide(&self) {

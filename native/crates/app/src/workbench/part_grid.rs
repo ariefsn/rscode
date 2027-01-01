@@ -204,6 +204,10 @@ impl Workbench {
             grid.set_visible(part, !hidden);
         }
         self.workspace_storage.lock().unwrap().set(&format!("{STORAGE_PREFIX}{}", hidden_key(part)), hidden.to_string());
+        #[cfg(any(target_os = "macos", test))]
+        if hidden != was_hidden && matches!(part, Part::SideBar | Part::AuxiliaryBar | Part::Panel) {
+            self.sync_webview_pane_focus();
+        }
         if part == Part::Panel && !hidden && was_hidden && self.panel_opens_maximized() && !self.is_panel_maximized() {
             self.toggle_maximized_panel(cx);
         }
