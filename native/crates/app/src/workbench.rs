@@ -888,6 +888,7 @@ impl Render for Workbench {
             .capture_any_mouse_down(cx.listener(|workbench, event: &gpui::MouseDownEvent, window, cx| {
                 workbench.cancel_keybinding_repeat();
                 workbench.cancel_terminal_selection_on_press(event.button);
+                workbench.extension_editor_gpui_press(window, cx);
                 workbench.user_activity(cx);
                 // menubar.ts: a press outside the focused bar is a focus out.
                 if workbench.menubar_focus.state == menubar::MenubarState::Focused {
@@ -1532,6 +1533,7 @@ impl Workbench {
         self.init_notebook_variables_view(None, cx);
         self.notebook_variables_editor_changed(cx);
         self.drop_closed_search_editors();
+        self.drop_closed_extension_editors();
         self.drop_closed_playground();
         self.sync_terminal_editors(terminal, cx);
         self.sync_walkthrough_tabs();

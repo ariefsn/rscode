@@ -19,7 +19,7 @@ use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, NSObject, NSObjectProtocol,
 use objc2::{AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{NSOpenPanel, NSView, NSWindow};
 use objc2_foundation::{NSArray, NSData, NSDictionary, NSError, NSHTTPURLResponse, NSNumber, NSObjectNSKeyValueCoding, NSOperationQueue, NSPoint, NSRect, NSSize, NSString, NSURL, NSURLResponse, NSURLSession, NSURLSessionConfiguration};
-use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKContentWorld, WKFrameInfo, WKNavigation, WKNavigationDelegate, WKOpenPanelParameters, WKScriptMessage, WKScriptMessageHandler, WKUIDelegate, WKURLSchemeHandler, WKURLSchemeTask, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration};
+use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKContentWorld, WKFrameInfo, WKFullscreenState, WKNavigation, WKNavigationDelegate, WKOpenPanelParameters, WKScriptMessage, WKScriptMessageHandler, WKUIDelegate, WKURLSchemeHandler, WKURLSchemeTask, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::{BRIDGE_SCRIPT, HOST_SCHEME, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, Resources, Response, Webview, is_host_page};
@@ -219,6 +219,41 @@ impl Native {
     }
 }
 
+// A `WKWebView` that keeps an unhandled Escape from leaving full screen. WebKit sends the key to the page first;
+// when the page leaves Escape unhandled, AppKit forwards `cancelOperation:` up the responder chain, where NSWindow
+// treats it as leaving full screen (rscode#921). Consuming the command here leaves the page's Escape handlers and the
+// workbench's own Escape bindings alone while the window stays full screen. In element full screen, WebKit's own
+// full-screen window controller leaves element full screen through this command, so it is forwarded there.
+define_class!(
+    #[unsafe(super(WKWebView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CodeGpuiWebView"]
+    struct EscapeConsumingWebView;
+
+    impl EscapeConsumingWebView {
+        #[unsafe(method(cancelOperation:))]
+        fn cancel_operation(&self, sender: Option<&AnyObject>) {
+            // SAFETY: `fullscreenState` is a WKWebView getter, on the main thread (`thread_kind = MainThreadOnly`).
+            let fullscreen = unsafe { self.fullscreenState() };
+            forward_element_escape(fullscreen, || {
+                // SAFETY: this view is main-thread-only. Start after the view to avoid calling this override
+                // again. AppKit tries the single-object action only on a responder that implements it.
+                unsafe {
+                    if let Some(next) = self.nextResponder() {
+                        next.tryToPerform_with(sel!(cancelOperation:), sender);
+                    }
+                }
+            });
+        }
+    }
+);
+
+fn forward_element_escape(fullscreen: WKFullscreenState, forward: impl FnOnce()) {
+    if fullscreen != WKFullscreenState::NotInFullscreen {
+        forward();
+    }
+}
+
 /// A WKWebView loading `url`, with the scheme and message handlers that answer it, and its UI delegate, which the
 /// caller keeps alive as long as the view.
 fn web_view(window: &Window, resources: Rc<Resources>, url: String) -> (View, Retained<UIDelegate>) {
@@ -256,8 +291,10 @@ fn web_view(window: &Window, resources: Rc<Resources>, url: String) -> (View, Re
         let script = WKUserScript::initWithSource_injectionTime_forMainFrameOnly(WKUserScript::alloc(mtm), &NSString::from_str(INPUT_COLOR_SCHEME_SCRIPT), WKUserScriptInjectionTime::AtDocumentStart, true);
         content.addUserScript(&script);
     }
-    // SAFETY: main thread; the view copies `configuration`.
-    let view = unsafe { WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), NSRect::ZERO, &configuration) };
+    let view = EscapeConsumingWebView::alloc(mtm).set_ivars(());
+    // SAFETY: `initWithFrame:configuration:` is WKWebView's designated initializer, on the main thread (`mtm`); the view copies `configuration`.
+    let view: Retained<EscapeConsumingWebView> = unsafe { msg_send![super(view), initWithFrame: NSRect::ZERO, configuration: &*configuration] };
+    let view: View = view.into_super();
     let no = objc2_foundation::NSNumber::new_bool(false);
     let no: &objc2::runtime::AnyObject = &no;
     // SAFETY: `drawsBackground` is a key WKWebView answers (private, macOS 10.12+) with an NSNumber; main thread.
@@ -533,28 +570,13 @@ impl MessageHandler {
 /// iframe. Mark the initiating document in WebKit's isolated client world, where page scripts cannot copy the
 /// mark. A detached frame fails evaluation. Only a generation number, never a filename, crosses this boundary.
 const PANEL_CLOSED: &str = "rscodeFileInputClosed";
-const CHECK_PANEL_DOCUMENT: &str = r#"(generation, opening, closed) => {
-    const frame = window.frameElement;
-    const root = document.documentElement;
-    if (!root || !frame || parent !== top || top.document.getElementById('active-frame') !== frame ||
-        top.document.getElementById('pending-frame') || !frame.getClientRects().length ||
-        top.getComputedStyle(frame).visibility !== 'visible' || document.hidden) return false;
-    if (opening) {
-        if (!root.fileInputGeneration) {
-            const retire = () => {
-                document.removeEventListener('visibilitychange', checkVisibility);
-                removeEventListener('pagehide', retire);
-                webkit.messageHandlers[closed].postMessage(root.fileInputGeneration);
-                delete root.fileInputGeneration;
-            };
-            const checkVisibility = () => { if (document.hidden) retire(); };
-            document.addEventListener('visibilitychange', checkVisibility);
-            addEventListener('pagehide', retire);
-        }
-        root.fileInputGeneration = generation;
-    }
-    return root.fileInputGeneration === generation;
-}"#;
+const CHECK_PANEL_DOCUMENT: &str = include_str!("file_input.js");
+
+/// A nested about:srcdoc or about:blank can inherit the extension's origin. WebKit supplies that origin
+/// separately from the request URL, with port zero when the custom scheme has no explicit port.
+fn is_panel_origin(expected: &url::Url, scheme: &str, host: &str, port: isize) -> bool {
+    scheme == HOST_SCHEME && !host.is_empty() && expected.host_str() == Some(host) && port == expected.port().unwrap_or_default() as isize
+}
 
 type PanelUrls = Retained<NSArray<NSURL>>;
 
@@ -671,11 +693,17 @@ impl UIDelegate {
         if !std::ptr::eq(&*view.window()?, &*window) || view.isHiddenOrHasHiddenAncestor() || !window.isVisible() || window.isMiniaturized() {
             return None;
         }
-        // SAFETY: the initiating frame and view are retained on WebKit's main thread. Both URLs and the
-        // frame's weak owning view may be absent, in which case the request has no owner.
-        let (sender, page, request) = unsafe { (frame.webView()?, view.URL()?, frame.request().URL()?) };
-        let local = |url: &NSURL| url.absoluteString().is_some_and(|url| is_host_page(&state.origin, &url.to_string()));
-        (std::ptr::eq(&*sender, &*view) && local(&page) && local(&request)).then_some((view, window))
+        // SAFETY: WebKit's main thread holds the view and frame. The security origin and its strings
+        // are retained. A missing request URL, page URL or weak owning view fails the check.
+        let (sender, page, scheme, host, port) = unsafe {
+            frame.request().URL()?;
+            let origin = frame.securityOrigin();
+            (frame.webView()?, view.URL()?.absoluteString()?, origin.protocol(), origin.host(), origin.port())
+        };
+        if !std::ptr::eq(&*sender, &*view) || !is_host_page(&state.origin, &page.to_string()) {
+            return None;
+        }
+        is_panel_origin(&state.origin, &scheme.to_string(), &host.to_string(), port).then_some((view, window))
     }
 
     /// Validate before showing the sheet and again before handing a selection to WebKit. Neither callback
@@ -939,9 +967,19 @@ mod tests {
     use objc2::runtime::NSObject;
     use objc2::{ClassType, sel};
     use objc2_foundation::{NSArray, NSNumber, NSOperatingSystemVersion, NSProcessInfo, NSString, NSURL};
-    use objc2_web_kit::WKWebView;
+    use objc2_web_kit::{WKFullscreenState, WKWebView};
 
-    use super::{OpenPanels, Retained, UIDelegate, answer_open_panel, open_panel_dialog, set_inspectable};
+    use super::{EscapeConsumingWebView, OpenPanels, Retained, UIDelegate, answer_open_panel, forward_element_escape, is_panel_origin, open_panel_dialog, set_inspectable};
+
+    #[test]
+    fn only_element_full_screen_forwards_escape_past_the_web_view() {
+        forward_element_escape(WKFullscreenState::NotInFullscreen, || panic!("Escape would leave window full screen"));
+        for state in [WKFullscreenState::EnteringFullscreen, WKFullscreenState::InFullscreen, WKFullscreenState::ExitingFullscreen] {
+            let mut forwarded = false;
+            forward_element_escape(state, || forwarded = true);
+            assert!(forwarded);
+        }
+    }
 
     /// WKWebView on macOS 13.0 to 13.2 has no `setInspectable:`, as a plain NSObject has none: the message would raise
     /// and abort the test (rscode#351, rscode#353).
@@ -955,6 +993,14 @@ mod tests {
     fn web_view_has_set_inspectable_from_macos_13_3() {
         let from_13_3 = NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion { majorVersion: 13, minorVersion: 3, patchVersion: 0 });
         assert_eq!(WKWebView::class().instance_method(sel!(setInspectable:)).is_some(), from_13_3);
+    }
+
+    /// The view subclass overrides `cancelOperation:` itself; without that override an unhandled Escape reaches
+    /// NSWindow and leaves full screen (rscode#921).
+    #[test]
+    fn web_view_consumes_cancel_operation() {
+        // class_copyMethodList only lists methods defined directly on the subclass.
+        assert!(EscapeConsumingWebView::class().instance_methods().iter().any(|method| method.name() == sel!(cancelOperation:)));
     }
 
     /// `<input type=file webkitdirectory>` picks folders only and a plain input files only, as Chromium's
@@ -974,6 +1020,16 @@ mod tests {
     #[test]
     fn the_ui_delegate_answers_a_file_input() {
         assert!(UIDelegate::class().instance_method(sel!(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:)).is_some());
+    }
+
+    #[test]
+    fn a_file_input_must_have_the_assigned_security_origin() {
+        let expected = url::Url::parse("vscode-webview://extension/index.html").unwrap();
+        assert!(is_panel_origin(&expected, "vscode-webview", "extension", 0));
+        assert!(!is_panel_origin(&expected, "vscode-webview", "other", 0));
+        assert!(!is_panel_origin(&expected, "https", "extension", 0));
+        assert!(!is_panel_origin(&expected, "vscode-webview", "extension", 8443));
+        assert!(!is_panel_origin(&expected, "", "", 0));
     }
 
     fn picked_files() -> Retained<NSArray<NSURL>> {
