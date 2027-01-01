@@ -633,23 +633,41 @@ impl Workbench {
     pub(super) fn activate_column(&mut self, column: &Value, opening: Option<(&str, &std::path::Path)>) {
         self.leave_panel_group();
         let Some(column) = column.as_i64().filter(|column| *column >= 0 || *column == -2) else { return };
+        match self.existing_column(column, opening) {
+            Some(target) => self.activate_group(target),
+            None => self.add_column(column),
+        }
+    }
+
+    /// Add and activate the requested column once the editor is ready to open.
+    pub(super) fn add_column(&mut self, column: i64) {
         let direction = self.side_by_side_direction();
-        if (0..9).contains(&column) {
-            while self.groups_in_grid_order().len() <= column as usize {
-                let last = *self.groups_in_grid_order().last().expect("one group at least");
+        let target = if (0..9).contains(&column) {
+            let mut groups = self.groups_in_grid_order();
+            while groups.len() <= column as usize {
+                let last = *groups.last().expect("one group at least");
                 self.activate_group(last);
                 self.add_group_beside(direction);
+                groups = self.groups_in_grid_order();
             }
-        }
-        let target = match self.groups_in_grid_order().get(column as usize) {
-            Some(&group) if column >= 0 => group,
-            _ => {
-                let has_opening = |workbench: &Self, group: u32| opening.is_some_and(|(scheme, path)| workbench.editors.group_tabs(group).0.iter().any(|editor| editor.document().matches_tab_resource(scheme, path)));
-                let side = self.group_in_direction(direction).filter(|group| !self.editors.locked.contains(group) || has_opening(self, *group));
-                side.unwrap_or_else(|| self.add_group_beside(direction))
-            }
+            groups[column as usize]
+        } else {
+            self.add_group_beside(direction)
         };
         self.activate_group(target);
+    }
+
+    /// Resolve a requested column without changing the layout. A missing column needs a new group.
+    pub(super) fn existing_column(&self, column: i64, opening: Option<(&str, &std::path::Path)>) -> Option<u32> {
+        if column >= 0 {
+            let group = self.groups_in_grid_order().get(column as usize).copied();
+            if group.is_some() || column < 9 {
+                return group;
+            }
+        }
+        self.group_in_direction(self.side_by_side_direction()).filter(|group| {
+            !self.editors.locked.contains(group) || opening.is_some_and(|(scheme, path)| self.editors.group_tabs(*group).0.iter().any(|editor| editor.document().matches_tab_resource(scheme, path)))
+        })
     }
 
     /// editorGroupFinder.ts `doFindGroup` for an open without a group or `options.index`: the most recently active group
@@ -726,9 +744,13 @@ impl Workbench {
 
     /// Makes `group` the active one: its code editor state comes back from `views`, the leaving one goes there.
     pub(super) fn activate_group(&mut self, group: u32) {
+        self.swap_group(group, 0);
+    }
+
+    fn swap_group(&mut self, group: u32, previous_rank: usize) -> usize {
         let previous = self.editors.id;
         if group == previous {
-            return;
+            return 0;
         }
         let view = self.editor_groups.views.remove(&group).unwrap_or_default();
         let leaving = GroupView {
@@ -737,19 +759,53 @@ impl Workbench {
             minimap_info: std::mem::replace(&mut self.minimap.info, view.minimap_info),
         };
         self.editor_groups.views.insert(previous, leaving);
-        self.editors.activate_group(group);
+        let rank = self.editors.swap_group(group, previous_rank);
         if let Some(part) = self.part_of_group(group) {
             self.editor_groups.switch_part(part);
         }
         self.find_editor_changed();
+        rank
     }
 
-    /// Runs `run` with `group` as the active group, then brings the active group and part back.
+    /// Run with `group` active, then restore the active group and part. Drawing or laying out an inactive
+    /// group must leave it in its original position in the order used by `remove_group`.
     pub(super) fn with_group<R>(&mut self, group: u32, run: impl FnOnce(&mut Self) -> R) -> R {
         let (active, part) = (self.editors.id, self.editor_groups.part);
-        self.activate_group(group);
+        let rank = self.swap_group(group, 0);
         let result = run(self);
+        self.swap_group(active, if self.editors.id == group { rank } else { 0 });
+        self.editor_groups.switch_part(part);
+        result
+    }
+
+    /// editorGroupView.ts `EditorActivation.RESTORE`: reveal the group on success, leave the original group
+    /// and part active even on error. Replacing a preview can close its focused secondary side.
+    pub(super) fn show_preserving_group<T>(&mut self, show: impl FnOnce(&mut Self) -> Result<T, Value>) -> Result<T, Value> {
+        let (focused, part) = (self.editors.id, self.editor_groups.part);
+        let order = self.editors.group_ids_mru();
+        let had_modal = focused == MODAL_GROUP || self.editors.group(MODAL_GROUP).is_some();
+        let previous_focus = self.editor_groups.modal_previous_focus.clone();
+        self.leave_panel_group();
+        let active = self.editors.id;
+        let result = show(self);
+        let group = self.editors.id;
+        if result.is_ok() && self.part_of_group(group).is_some() && let Some(grid) = self.editor_groups.grid.as_mut() {
+            let maximized = grid.is_maximized();
+            grid.restore_group(group);
+            if maximized && !grid.is_maximized() && self.editor_groups.part == MAIN_PART {
+                self.named_layout_group_restored();
+            }
+        }
         self.activate_group(active);
+        // `enter_modal_group` can create a detached group before the first file read fails.
+        if result.is_err() && !had_modal && self.editors.group(MODAL_GROUP).is_some_and(|group| group.editors.is_empty()) {
+            self.remove_group(MODAL_GROUP);
+            self.editor_groups.modal_previous_focus = previous_focus;
+        }
+        if focused != active && (is_panel_group(focused) || self.editors.side_group() == Some(focused)) {
+            self.activate_group(focused);
+        }
+        self.editors.restore_group_order(&order);
         self.editor_groups.switch_part(part);
         result
     }
