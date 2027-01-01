@@ -34,6 +34,7 @@ mod comment;
 pub(crate) mod cursor;
 pub mod drag_and_drop;
 mod edit;
+pub(crate) mod edit_batch;
 mod utf16_offsets;
 #[cfg(test)]
 pub(crate) use edit::tests::editor as test_editor;
@@ -590,6 +591,7 @@ pub fn pattern_word_bytes(pattern: &onig::Regex, line: &str) -> Vec<Range<usize>
 thread_local! {
     /// How many times `word_occurrences` scanned a document on this thread.
     pub(crate) static OCCURRENCE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OCCURRENCE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Whole-word, case-sensitive occurrences of `word` in char ranges, as `TextualDocumentHighlightProvider` finds them.
@@ -607,16 +609,17 @@ pub fn word_occurrences(lines: &[String], word: &str) -> Vec<(usize, Range<usize
         let (mut counted, mut column) = (0, 0);
         let mut from = 0;
         while let Some(offset) = line[from..].find(word) {
+            #[cfg(test)]
+            OCCURRENCE_VISITS.with(|visits| visits.set(visits.get() + 1));
             let start = from + offset;
-            let end = start + word.len();
-            let bounded = line[..start].chars().next_back().is_none_or(|c| !is_word_char(c)) && line[end..].chars().next().is_none_or(|c| !is_word_char(c));
+            // textModelSearch.ts `Searcher.next`: the next search starts where this match ends, also when the match
+            // is rejected, so a long run of the word's chars is read once.
+            from = start + word.len();
+            let bounded = line[..start].chars().next_back().is_none_or(|c| !is_word_char(c)) && line[from..].chars().next().is_none_or(|c| !is_word_char(c));
             if bounded {
                 column += line[counted..start].chars().count();
                 counted = start;
                 found.push((line_index, column..column + word_chars));
-                from = end;
-            } else {
-                from = start + line[start..].chars().next().map_or(1, char::len_utf8);
             }
         }
     }
@@ -815,7 +818,7 @@ pub fn push_drawn_char(out: &mut String, c: char, visible: usize, tab_size: usiz
 /// its indent guides, its marker decorations. Every editor of the resource shares it.
 pub struct TextModel {
     pub document: TextDocument,
-    /// Updated with `document.lines` by `OpenEditor::replace`.
+    /// Updated with `document.lines` by `OpenEditor::replace_batch`.
     utf16_offsets: utf16_offsets::Utf16Offsets,
     /// `getVersionId`: 1 when opened, one more per content change.
     pub version_id: u32,
@@ -1508,12 +1511,30 @@ impl EditorGroup {
         self.activate(index);
     }
 
-    /// The file of an editor placeholder, read again: its editors in every group show `document` where they are.
+    /// The file of an editor placeholder, read again: its placeholders in every group show `document` where they are.
     pub fn resolve_placeholder(&mut self, document: TextDocument) {
         let resolved = OpenEditor::new(document, false, 0, self.undo_redo.clone());
-        let is_placeholder = |editor: &OpenEditor| editor.document().is(&resolved.document().scheme, &resolved.document().path);
+        self.show_over_placeholders(resolved.model);
+    }
+
+    /// The text Open Anyway gave the file in one group, unsaved edits included, shown over its placeholders too. False
+    /// when no editor has the file's text.
+    pub fn resolve_placeholder_from_open(&mut self, scheme: &str, path: &Path) -> bool {
+        let open = self.model(scheme, path).filter(|editor| editor.document().open_error.is_none());
+        let Some(model) = open.map(|editor| editor.model.clone()) else { return false };
+        self.show_over_placeholders(model);
+        true
+    }
+
+    /// An editor with text of its own keeps its model.
+    fn show_over_placeholders(&mut self, model: SharedModel) {
+        let (scheme, path) = {
+            let model = model.borrow();
+            (model.document.scheme.clone(), model.document.path.clone())
+        };
+        let is_placeholder = |editor: &OpenEditor| editor.document().is(&scheme, &path) && editor.document().open_error.is_some();
         for editor in self.all_editors_mut().filter(|editor| is_placeholder(editor)) {
-            *editor = OpenEditor { sticky: editor.sticky, last_active: editor.last_active, ..OpenEditor::of_model(resolved.model.clone(), editor.preview, editor.model_id) };
+            *editor = OpenEditor { sticky: editor.sticky, last_active: editor.last_active, ..OpenEditor::of_model(model.clone(), editor.preview, editor.model_id) };
         }
     }
 
@@ -1574,13 +1595,22 @@ impl EditorGroup {
         }
     }
 
-    /// The model of `scheme`/`path`, in an editor of any group or not; the active group's editor first.
+    /// The model of `scheme`/`path`, in an editor of any group or not; the active group's editor first. An editor
+    /// placeholder has no model upstream, so one answers only when no editor has the file's text.
     pub fn model(&self, scheme: &str, path: &Path) -> Option<&OpenEditor> {
-        self.all_editors().find(|editor| editor.document().is(scheme, path))
+        let mut placeholder = None;
+        for editor in self.all_editors().filter(|editor| editor.document().is(scheme, path)) {
+            if editor.document().open_error.is_none() {
+                return Some(editor);
+            }
+            placeholder = placeholder.or(Some(editor));
+        }
+        placeholder
     }
 
     pub fn model_mut(&mut self, scheme: &str, path: &Path) -> Option<&mut OpenEditor> {
-        self.all_editors_mut().find(|editor| editor.document().is(scheme, path))
+        let placeholder = self.model(scheme, path)?.document().open_error.is_some();
+        self.all_editors_mut().find(|editor| editor.document().is(scheme, path) && editor.document().open_error.is_some() == placeholder)
     }
 
     /// The tabs of every group, the active group's first; `editors` holds the active group's alone.
@@ -1604,6 +1634,20 @@ impl EditorGroup {
     /// The editor groups, most recently active first; the panel's group is not one.
     pub fn group_ids_mru(&self) -> Vec<u32> {
         std::iter::once(self.id).chain(self.group_mru.iter().copied()).filter(|id| !is_panel_group(*id) && !self.is_side_group(*id)).collect()
+    }
+
+    /// Undo temporary group activations without reactivating every editor. As in editorPart.ts
+    /// `getGroups(MOST_RECENTLY_ACTIVE)`, groups never activated by the user follow in creation order.
+    pub(crate) fn restore_group_order(&mut self, previous: &[u32]) {
+        let mut restored = 0;
+        for &group in previous {
+            if group != self.id && let Some(offset) = self.group_mru[restored..].iter().position(|id| *id == group) {
+                self.group_mru.swap(restored, restored + offset);
+                restored += 1;
+            }
+        }
+        // Group ids increase as groups are added, including the intermediate columns of a distant open.
+        self.group_mru[restored..].sort_unstable();
     }
 
     /// Whether `id` is the group of a side by side editor's secondary side.
@@ -1674,8 +1718,14 @@ impl EditorGroup {
 
     /// Makes group `id` the active one (`activateGroup`); its editor follows what other groups did to its model.
     pub fn activate_group(&mut self, id: u32) {
+        self.swap_group(id, 0);
+    }
+
+    /// Put the leaving group at `previous_rank` in the inactive groups' MRU and return the incoming group's
+    /// old rank. A temporary swap can then put it back without copying the MRU on each frame.
+    pub(crate) fn swap_group(&mut self, id: u32, previous_rank: usize) -> usize {
         if id == self.id {
-            return;
+            return 0;
         }
         let index = self.other_groups.iter().position(|group| group.id == id).expect("activating an open group");
         let mut group = self.other_groups.remove(index);
@@ -1688,11 +1738,15 @@ impl EditorGroup {
         std::mem::swap(&mut self.diff_part_width, &mut group.diff_part_width);
         std::mem::swap(&mut self.diff_split_ratio, &mut group.diff_split_ratio);
         self.other_groups.push(group);
-        self.group_mru.retain(|group| *group != id);
-        self.group_mru.insert(0, previous);
+        let rank = self.group_mru.iter().position(|group| *group == id).unwrap_or(self.group_mru.len());
+        if rank < self.group_mru.len() {
+            self.group_mru.remove(rank);
+        }
+        self.group_mru.insert(previous_rank.min(self.group_mru.len()), previous);
         if let Some(editor) = self.active_mut() {
             editor.sync_with_model();
         }
+        rank
     }
 
     /// Whether the part has more than one editor group.
@@ -2385,6 +2439,16 @@ mod tests {
         assert_eq!(word_occurrences(&text, "über"), [(0, 0..4), (0, 18..22), (1, 2..6), (2, 9..13)]);
         assert_eq!(word_occurrences(&text, "über_x"), [(0, 5..11)]);
         assert!(word_occurrences(&text, "x").is_empty(), "each x touches a word char");
+    }
+
+    /// `Searcher.next` resumes at the end of a rejected match. A binary file opened anyway can hold millions of
+    /// NULs on one line, and the word under the cursor is then a run of them.
+    #[test]
+    fn scans_a_long_run_of_one_word_char_once() {
+        let text = lines(&"\0".repeat(4_000_000));
+        let before = OCCURRENCE_VISITS.get();
+        assert!(word_occurrences(&text, &"\0".repeat(500)).is_empty());
+        assert_eq!(OCCURRENCE_VISITS.get() - before, 8_000);
     }
 
     #[test]

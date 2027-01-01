@@ -94,6 +94,55 @@ pub struct WebviewEvent {
     pub read: Option<ResourceRead>,
 }
 
+/// One WKWebView can outlive its content and move between GPUI windows. The script echoes the generation it saw
+/// when it asked for focus. A panel handle alone can already name another webview when the workbench reads the event.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct PageFocus {
+    generation: std::cell::Cell<u64>,
+    hidden: std::cell::Cell<bool>,
+    queued: std::cell::Cell<bool>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl PageFocus {
+    fn renew(&self) -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // A newly created webview must not reuse the generation of a disposed one, even for the same panel.
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let generation = NEXT.fetch_add(1, Ordering::Relaxed);
+        self.generation.set(generation);
+        self.queued.set(false);
+        generation
+    }
+
+    fn hide(&self) {
+        self.hidden.set(true);
+        self.queued.set(false);
+    }
+
+    fn show(&self) -> Option<u64> {
+        self.hidden.replace(false).then(|| self.renew())
+    }
+
+    fn current(&self, generation: u64) -> bool {
+        generation != 0 && !self.hidden.get() && self.generation.get() == generation
+    }
+
+    /// Coalesce repeated calls while the window's event task is waiting to run.
+    fn queue(&self, generation: u64) -> bool {
+        self.current(generation) && !self.queued.replace(true)
+    }
+
+    fn pending(&self, generation: u64) -> bool {
+        self.current(generation) && self.queued.get()
+    }
+
+    fn take(&self, generation: u64) -> bool {
+        self.current(generation) && self.queued.replace(false)
+    }
+}
+
 /// webviewElement.ts `loadResource` of an extension file system provider's resource: `respond` gets its bytes, or
 /// `None` when the read failed.
 pub struct ResourceRead {
@@ -130,6 +179,13 @@ fn pre_dir_on(app_root: &Path, os: Os) -> PathBuf {
 }
 
 impl Webview {
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn for_focus_test(got_focus: Rc<std::cell::Cell<Option<u64>>>, keyboard: Rc<std::cell::Cell<bool>>) -> Self {
+        let native = Native::for_focus_test(got_focus, keyboard);
+        let resources = Rc::new(Resources { id: String::new(), pre_dir: PathBuf::new(), roots: RefCell::default(), events: futures::channel::mpsc::unbounded().0 });
+        Self { native, resources, pending: None }
+    }
+
     /// A hidden webview over `window` loading the host page; `origin` is the webview's `this.origin`, the salt of its host name.
     pub fn new(window: &gpui::Window, id: &str, origin: &str, extension_id: &str, pre_dir: PathBuf, roots: Vec<files::Resource>, events: UnboundedSender<WebviewEvent>) -> Self {
         let resources = Rc::new(Resources { id: id.to_string(), pre_dir, roots: RefCell::new(roots), events });
@@ -167,7 +223,13 @@ impl Webview {
     /// window it moved to instead of going blank. A no-op off macOS, where webviews are placed views.
     pub fn reattach(&mut self, window: &mut gpui::Window, cx: &mut gpui::App) -> bool {
         #[cfg(target_os = "macos")]
-        return self.native.reattach(window, cx);
+        {
+            let attached = self.native.reattach(window, cx);
+            if attached {
+                self.show_page();
+            }
+            attached
+        }
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (window, cx);
@@ -188,7 +250,16 @@ impl Webview {
 
     /// `webviewElement.ts` `_send`: posts `{ channel, args }` on the host page's port.
     pub fn send(&mut self, channel: &str, data: Value) {
-        let script = format!("globalThis.__vscodeWebviewHost.post({}, {})", json!(channel), data);
+        #[cfg(target_os = "macos")]
+        if channel == "content"
+            && let Some(generation) = self.native.replace_page()
+        {
+            return self.post_script(format!("globalThis.__vscodeWebviewHost.post('content', globalThis.__vscodeSetPageFocus('{generation}', {data}))"));
+        }
+        self.post_script(format!("globalThis.__vscodeWebviewHost.post({}, {})", json!(channel), data));
+    }
+
+    fn post_script(&mut self, script: String) {
         match &mut self.pending {
             Some(pending) => pending.push(script),
             None => self.native.evaluate(&script),
@@ -203,6 +274,8 @@ impl Webview {
     }
 
     pub fn set_local_resource_roots(&self, roots: Vec<files::Resource>) {
+        #[cfg(target_os = "linux")]
+        self.native.trust_resource_roots(&roots);
         *self.resources.roots.borrow_mut() = roots;
     }
 
@@ -256,6 +329,14 @@ impl Webview {
 
     pub fn has_keyboard(&self) -> bool {
         self.native.has_keyboard()
+    }
+
+    /// Consume a WebView2 focus transition that a newer GPUI focus request has not superseded.
+    pub fn take_native_focus(&self, _window: &gpui::Window) -> bool {
+        #[cfg(target_os = "windows")]
+        return self.native.take_native_focus(_window);
+        #[cfg(not(target_os = "windows"))]
+        false
     }
 
     /// webviewFindWidget.ts `reveal`: the find widget over the host page's top right, its input focused. `styles` is
@@ -433,6 +514,26 @@ pub fn resource_uri(host: &str, decoded_path: &str, decoded_query: &str) -> Opti
     Some(files::Resource { scheme: scheme.to_owned(), authority: decode_authority(encoded_authority), path: decoded_path.to_owned(), query: decoded_query.to_owned() })
 }
 
+/// The host `asWebviewUri` gives a resource of `root`, lowercase as WebKit sends it: `{scheme}+{authority}` with the
+/// authority as webview.ts `encodeAuthority` writes it, under RESOURCE_AUTHORITY.
+#[cfg(any(target_os = "linux", test))]
+pub fn resource_host(root: &files::Resource) -> String {
+    format!("{}+{}.{RESOURCE_AUTHORITY}", root.scheme, encode_authority(&root.authority)).to_ascii_lowercase()
+}
+
+/// webview.ts `encodeAuthority`: an ASCII letter or digit stays, any other UTF-16 code unit is `-` and four hex digits.
+#[cfg(any(target_os = "linux", test))]
+fn encode_authority(authority: &str) -> String {
+    let mut encoded = String::with_capacity(authority.len());
+    for unit in authority.encode_utf16() {
+        match char::from_u32(unit.into()).filter(char::is_ascii_alphanumeric) {
+            Some(character) => encoded.push(character),
+            None => encoded.push_str(&format!("-{unit:04x}")),
+        }
+    }
+    encoded
+}
+
 /// webview.ts `decodeAuthority`: each `-` and four hex digits is the character of that code.
 fn decode_authority(encoded: &str) -> String {
     let mut decoded = String::new();
@@ -572,6 +673,10 @@ fn host_page_url(id: &str, origin: &str, extension_id: &str) -> String {
 fn host_message(id: &str, text: &str) -> Option<WebviewEvent> {
     let Ok(Value::Object(mut message)) = serde_json::from_str(text) else { return None };
     let channel = message.remove("channel").and_then(|channel| channel.as_str().map(str::to_string)).unwrap_or_default();
+    // Only the macOS element's separate, main-frame-only focus handler can originate this event.
+    if channel == "request-focus" {
+        return None;
+    }
     let data = message.remove("data").unwrap_or(Value::Null);
     Some(WebviewEvent { id: id.to_string(), channel, data, read: None })
 }
@@ -768,7 +873,15 @@ const BRIDGE_SCRIPT: &str = concat!(
     }
     port = transfer[0];
     port.onmessage = e => {
+      // The page already received keyup. Only did-keydown feeds the workbench's keybindings.
+      if (e.data.channel === 'did-keyup') {
+        return;
+      }
       const { channel, data } = e.data;
+      // webviewElement.ts relays mouse activity to the outer DOM window. GPUI has no listener for it.
+      if (channel === 'did-mouse-move') {
+        return;
+      }
       native.postMessage(JSON.stringify({ channel, data: channel === 'onmessage' ? serialize(data.message) : data }));
     };
     native.postMessage(JSON.stringify({ channel: 'webview-ready', data: message.data }));
@@ -963,6 +1076,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_host_message_channel_cannot_request_webview_focus() {
+        assert!(host_message("panel", r#"{"channel":"request-focus","data":1}"#).is_none());
+        let message = host_message("panel", r#"{"channel":"onmessage","data":{"channel":"request-focus"}}"#).unwrap();
+        assert_eq!(message.channel, "onmessage");
+    }
+
+    #[test]
+    fn a_webview_focus_request_belongs_to_one_visible_page() {
+        let page = PageFocus::default();
+        assert!(!page.queue(0));
+        let first = page.renew();
+        assert!(!page.take(first), "a generation alone is not a request");
+        assert!(page.queue(first));
+        assert!(!page.queue(first), "coalesce repeated focus calls");
+        assert_eq!(page.show(), None, "another frame of the same page");
+        assert!(page.pending(first), "routing to another window leaves the request pending");
+        page.hide();
+        assert!(!page.pending(first));
+        assert!(!page.queue(first));
+        let hidden = page.renew();
+        assert!(!page.queue(hidden), "receiving content leaves a hidden page hidden");
+        let shown = page.show().unwrap();
+        assert!(!page.queue(hidden), "a message sent before the reveal");
+        assert!(page.queue(shown));
+        assert!(!page.take(first), "hiding even a retained page invalidates the request");
+        assert!(page.take(shown), "the stale request did not consume the new one");
+        assert!(!page.take(shown));
+        assert!(page.queue(shown));
+        let content = page.renew();
+        assert!(!page.take(shown), "replacement content");
+        assert!(!page.queue(shown), "a late message from the old script");
+        assert!(page.queue(content));
+        assert!(page.pending(content));
+        page.hide();
+        let attached = page.show().unwrap();
+        assert!(!page.take(content), "reattached before deferred focus");
+        assert!(page.queue(attached));
+        assert!(page.pending(attached));
+        let recreated = PageFocus::default();
+        let fresh = recreated.renew();
+        assert!(recreated.queue(fresh));
+        assert!(!recreated.take(attached), "the panel id was reused");
+        assert!(recreated.take(fresh));
+    }
+
+    #[test]
     fn host_messages_use_the_origin_assigned_to_the_view() {
         let page = host_page_url("view", "salt", "extension");
         let expected = url::Url::parse(&page).unwrap();
@@ -989,6 +1148,21 @@ mod tests {
         assert_eq!(pre_dir_on(package, Os::Windows), package.join(pre));
         for os in [Os::Macintosh, Os::Linux] {
             assert_eq!(pre_dir_on(checkout, os), checkout.join(pre));
+        }
+    }
+
+    #[test]
+    fn a_root_s_resource_host_is_the_one_as_webview_uri_gives_its_resources() {
+        let resource = |scheme: &str, authority: &str, path: &str| files::Resource { scheme: scheme.into(), authority: authority.into(), path: path.into(), query: String::new() };
+        assert_eq!(resource_host(&resource("file", "", "/w")), "file+.vscode-resource.vscode-cdn.net");
+        assert_eq!(resource_host(&resource("memfs", "my-host", "/")), "memfs+my-002dhost.vscode-resource.vscode-cdn.net");
+        assert_eq!(resource_host(&resource("vscode-remote", "wsl+x", "/")), "vscode-remote+wsl-002bx.vscode-resource.vscode-cdn.net");
+        // A code unit past ASCII, and each half of a surrogate pair, as `charCodeAt` gives them.
+        assert_eq!(resource_host(&resource("memfs", "é😀", "/")), "memfs+-00e9-d83d-de00.vscode-resource.vscode-cdn.net");
+        // resource_uri reads the root back from its host.
+        for root in [resource("file", "", "/w"), resource("memfs", "my-host", "/a"), resource("vscode-remote", "wsl+x", "/a")] {
+            let back = resource_uri(&resource_host(&root), &root.path, "").expect("a resource host");
+            assert_eq!((back.scheme, back.authority), (root.scheme, root.authority));
         }
     }
 

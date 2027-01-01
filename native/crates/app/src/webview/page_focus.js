@@ -5,20 +5,34 @@
 // false, so index.html's `trackFocus` reports nothing. Runs in the top frame before
 // index.html's script and puts its script at the head of each document `toContentHtml` parses, as edit_context.js does.
 (() => {
-  const native = window.webkit.messageHandlers.vscodeWebviewHost;
-  // The app takes messages of the top frame only, so the content frame posts through this.
-  globalThis.__vscodeRequestFocus = () => native.postMessage(JSON.stringify({ channel: 'request-focus', data: null }));
-  const install = () => {
+  const native = window.webkit.messageHandlers['request-focus'];
+  let generation, content;
+  // The app changes the generation before replacing the content or showing a retained view again. Keep the content's
+  // identity across a hide or a move. A replaced frame can still be active while index.html loads the next one.
+  globalThis.__vscodeSetPageFocus = (value, args) => {
+    generation = value;
+    if (args) {
+      content = value;
+      // pre/index.html awaits workerReady before toContentHtml passes contents straight to the parser. Keep the
+      // stamp with those bytes across the MessagePort, even if another content update has already been sent.
+      args.contents = { page: value, html: args.contents };
+      return args;
+    }
+  };
+  // Only the top frame can ask WebKit. Match the actual active document, including when a pending frame has a copy
+  // of the script. Ignore index.html's own focus calls, while letting an extension's 'message' move the focus.
+  globalThis.__vscodeRequestFocus = (source, page) => {
+    const channel = window.event?.data?.channel;
+    if (source && page && page === content && source === document.getElementById('active-frame')?.contentDocument
+        && channel !== 'focus' && channel !== 'execCommand') {
+      native.postMessage(generation);
+    }
+  };
+  const install = page => {
     const request = () => {
-      const frame = window.frameElement;
       // index.html sets the content's `window.parent` to the content itself.
-      const host = frame?.ownerDocument.defaultView;
-      // `pending-frame` is still hidden and takes no focus in Electron. index.html itself focuses the content as it
-      // handles these messages of the app, which has given the view the keyboard already. The extension's own messages
-      // reach the page inside index.html's handler too, on the channel `message`.
-      const channel = host?.event?.data?.channel;
-      if (frame?.id === 'active-frame' && !document.hasFocus() && channel !== 'focus' && channel !== 'execCommand') {
-        host.__vscodeRequestFocus();
+      if (!document.hasFocus()) {
+        window.frameElement?.ownerDocument.defaultView.__vscodeRequestFocus(document, page);
       }
     };
     const focusElement = HTMLElement.prototype.focus;
@@ -38,10 +52,13 @@
   };
   const parseFromString = DOMParser.prototype.parseFromString;
   DOMParser.prototype.parseFromString = function (text, type) {
-    const parsed = parseFromString.call(this, text, type);
-    if (type === 'text/html') {
+    if (type !== 'text/html' || typeof text?.page !== 'string' || !/^[1-9]\d*$/.test(text.page)) {
+      return parseFromString.call(this, text, type);
+    }
+    const parsed = parseFromString.call(this, text.html, type);
+    if (text.page === content) {
       const script = parsed.createElement('script');
-      script.textContent = `(${install})();`;
+      script.textContent = `(${install})(${JSON.stringify(text.page)});`;
       parsed.head.prepend(script);
     }
     return parsed;
